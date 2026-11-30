@@ -308,9 +308,13 @@ class SubscriptionDashboard {
 		const weeks = plan ? plan.week_plans.map((w) => w.name) : [];
 		this.plan.set_df_property("week_plan", "options", [""].concat(weeks));
 		this.plan.set_value("week_plan", weeks.length === 1 ? weeks[0] : "");
-		if (plan && plan.has_date_limit && plan.start_date) {
-			const start = frappe.datetime.str_to_obj(plan.start_date) > new Date() ? plan.start_date : this.plan.get_value("start_date");
-			this.plan.set_value("start_date", start);
+		if (plan) {
+			// Keep the picked date when it is inside the plan's window, else move it to
+			// the earliest date the app would offer.
+			const current = this.plan.get_value("start_date");
+			if (!current || current < plan.earliest_start || current > plan.latest_start) {
+				this.plan.set_value("start_date", plan.earliest_start);
+			}
 		}
 		this.refresh();
 	}
@@ -337,9 +341,7 @@ class SubscriptionDashboard {
 		const week = plan.week_plans.find((w) => w.name === this.plan.get_value("week_plan"));
 		const bits = [`${plan.min_calories}–${plan.max_calories} kcal`];
 		if (week) bits.push(__("Delivers {0}", [week.days.map((d) => d.slice(0, 3)).join(", ")]));
-		if (plan.has_date_limit) {
-			bits.push(__("Available {0} – {1}", [frappe.datetime.str_to_user(plan.start_date), frappe.datetime.str_to_user(plan.end_date)]));
-		}
+		bits.push(__("Starts {0} – {1}", [frappe.datetime.str_to_user(plan.earliest_start), frappe.datetime.str_to_user(plan.latest_start)]));
 		const limit = this.plan.get_value("period_type") === "Month" ? this.setup.max_months : this.setup.max_weeks;
 		if (limit) bits.push(__("Max {0} {1}(s)", [limit, __(this.plan.get_value("period_type") || "Week").toLowerCase()]));
 		this.$("plan-hint").html(bits.join(" · "));
@@ -353,13 +355,13 @@ class SubscriptionDashboard {
 		const d = new frappe.ui.Dialog({
 			title: existing ? __("Edit Address") : __("New Delivery Address"),
 			fields: [
-				{ fieldtype: "Data", fieldname: "address_title", label: __("Label"), description: __("e.g. Home, Office") },
+				{ fieldtype: "Data", fieldname: "address_title", label: __("Label"), reqd: 1, description: __("e.g. Home, Office") },
 				{ fieldtype: "Data", fieldname: "zone", label: __("Zone"), reqd: 1 },
 				{ fieldtype: "Data", fieldname: "street_no", label: __("Street No"), reqd: 1 },
 				{ fieldtype: "Column Break" },
 				{ fieldtype: "Data", fieldname: "city", label: __("City"), default: "Doha" },
 				{ fieldtype: "Data", fieldname: "building_no", label: __("Building No"), reqd: 1 },
-				{ fieldtype: "Data", fieldname: "unit_no", label: __("Unit No") },
+				{ fieldtype: "Data", fieldname: "unit_no", label: __("Unit No"), reqd: 1 },
 				{ fieldtype: "Section Break" },
 				{
 					fieldtype: "MultiCheck",
@@ -374,15 +376,22 @@ class SubscriptionDashboard {
 					})),
 				},
 				{ fieldtype: "Small Text", fieldname: "delivery_instructions", label: __("Delivery Instructions") },
-				{ fieldtype: "Section Break", label: __("Location (optional)"), collapsible: 1 },
-				{ fieldtype: "Data", fieldname: "latitude", label: __("Latitude") },
+				{ fieldtype: "Section Break", label: __("Location") },
+				{ fieldtype: "Data", fieldname: "latitude", label: __("Latitude"), reqd: 1, description: __("e.g. 25.2854") },
 				{ fieldtype: "Column Break" },
-				{ fieldtype: "Data", fieldname: "longitude", label: __("Longitude") },
+				{ fieldtype: "Data", fieldname: "longitude", label: __("Longitude"), reqd: 1, description: __("e.g. 51.5310") },
 			],
 			primary_action_label: existing ? __("Update") : __("Add"),
 			primary_action: (values) => {
 				if (!values.delivery_days || !values.delivery_days.length) {
 					frappe.msgprint(__("Select at least one delivery day."));
+					return;
+				}
+				// Same check as the app's location picker: a real point, not 0,0.
+				const lat = Number(values.latitude);
+				const lng = Number(values.longitude);
+				if (!Number.isFinite(lat) || !Number.isFinite(lng) || Math.abs(lat) > 90 || Math.abs(lng) > 180 || (lat === 0 && lng === 0)) {
+					frappe.msgprint(__("Enter a valid latitude and longitude for the address."));
 					return;
 				}
 				if (existing) this.new_addresses[index] = values;
@@ -537,8 +546,18 @@ class SubscriptionDashboard {
 				onchange: changed,
 			},
 			{ fieldtype: "Column Break" },
-			{ fieldtype: "Data", fieldname: "contact_phone", label: __("Contact Phone"), options: "Phone", onchange: changed },
+			{ fieldtype: "Data", fieldname: "contact_phone", label: __("Contact Phone"), description: __("8 digits") },
 		]);
+		const phone = this.contact.get_field("contact_phone");
+		phone.$input
+			.attr({ inputmode: "numeric", placeholder: "5555 1234" })
+			.wrap('<div class="swb-phone"></div>')
+			.before(`<span>+${SWB_COUNTRY_CODE}</span>`)
+			.on("input", () => {
+				const local = swb_local_mobile(phone.$input.val()).slice(0, 8);
+				if (phone.$input.val() !== local) phone.$input.val(local);
+				changed();
+			});
 	}
 
 	// ---------- payload / preview ----------
@@ -563,8 +582,15 @@ class SubscriptionDashboard {
 			allergens: [...this.allergens],
 			health_goals: [...this.health_goals],
 			contact_person_name: contact.contact_person_name,
-			contact_phone: contact.contact_phone,
+			// Read from the input, not the control value, which only updates on change.
+			contact_phone: swb_local_mobile(this.contact.get_field("contact_phone").$input.val()),
 		};
+	}
+
+	// Digits only and 8 long, as the server checks; a landline is fine here.
+	preference_errors() {
+		const phone = this.preference_payload().contact_phone;
+		return phone && phone.length !== 8 ? [__("Delivery contact phone must be 8 digits.")] : [];
 	}
 
 	// What create_draft_subscription takes; preview reads the plan part of it.
@@ -646,10 +672,15 @@ class SubscriptionDashboard {
 		const p = plan && !this.preview_pending ? this.preview : null;
 		const priced = p && !(p.errors || []).length;
 		// Server messages can carry staff-typed text: escape them.
-		const errors = [...this.customer_errors(), ...this.address_errors(), ...((p && p.errors) || []).map(esc)];
 		const missing = this.missing_days();
 		const draft = this.mode === "existing" && this.customer && this.customer.draft_order;
 		const address_count = this.addresses.size + this.new_addresses.length;
+		const errors = [...this.customer_errors(), ...this.address_errors(), ...this.preference_errors(), ...((p && p.errors) || []).map(esc)];
+		// The app's checkout needs every delivery day covered. With addresses given that
+		// is checked here; with none the customer adds them in the app.
+		if (address_count && missing.length) {
+			errors.push(esc(__("No address delivers on {0}.", [missing.map((d) => __(d)).join(", ")])));
+		}
 		const prefs = this.preference_payload();
 		const has_prefs = !!(prefs.allergens.length || prefs.health_goals.length || prefs.contact_person_name || prefs.contact_phone);
 		const updates = address_count || plan || has_prefs;
@@ -691,8 +722,8 @@ class SubscriptionDashboard {
 							: __("A draft without a plan is created. The customer finishes the plan and payment in the app after signing up with this mobile number.")
 				}</div>
 				${
-					missing.length
-						? `<div class="swb-muted swb-small">${esc(__("No address delivers on {0} yet — the customer adds one in the app before paying.", [missing.map((d) => __(d)).join(", ")]))}</div>`
+					!address_count && plan
+						? `<div class="swb-muted swb-small">${esc(__("No delivery address yet — the customer adds one in the app before paying."))}</div>`
 						: ""
 				}
 				${errors.length ? `<ul class="swb-blockers">${errors.map((e) => `<li>${e}</li>`).join("")}</ul>` : ""}

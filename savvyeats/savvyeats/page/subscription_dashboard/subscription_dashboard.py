@@ -35,6 +35,17 @@ from savvyeats.custom.sales_order_savvyeats import sales_order_delivery
 COUNTRY_CODE = "974"
 WEEK_DAYS = ["Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday", "Sunday"]
 
+# The rules below mirror the mobile app's plan builder and checkout, so a draft made
+# here is one the customer could have made themselves.
+# App fallbacks when App Settings leaves the period limits empty (SelectPhaseCubit).
+DEFAULT_MAX_WEEKS = 52
+DEFAULT_MAX_MONTHS = 24
+# A week plan must deliver at least this many days (SelectDeliveryDaysCubit).
+MIN_WEEK_PLAN_DAYS = 5
+# Without a plan end date, the latest start is this many days after the earliest.
+START_WINDOW_DAYS = 365
+MEAL_CHOICES = ("User Select Meal", "Savvy Choice")
+
 
 def _check_access():
 	# Every endpoint here is staff-only. Being whitelisted, they are otherwise callable
@@ -64,8 +75,11 @@ def get_setup_data():
 			days = [d.day for d in frappe.get_cached_doc("Week Plan", wp.week_plan).days]
 			week_plans.append({"name": wp.week_plan, "days": days})
 
+		earliest, latest = _start_window(plan)
 		dish_plans.append({
 			"name": plan.name,
+			"earliest_start": earliest,
+			"latest_start": latest,
 			"label": plan.display_plan_name or plan.plan_name,
 			"ui_type": plan.ui_type,
 			"has_date_limit": cint(plan.has_date_limit),
@@ -90,8 +104,8 @@ def get_setup_data():
 		),
 		"allergens": frappe.get_all("Allergen", filters={"enabled": 1}, order_by="allergen asc", pluck="name"),
 		"health_goals": frappe.get_all("Health Goal", filters={"enabled": 1}, order_by="health_goal asc", pluck="name"),
-		"max_weeks": cint(settings.max_weeks),
-		"max_months": cint(settings.max_months),
+		"max_weeks": _period_limit("Week"),
+		"max_months": _period_limit("Month"),
 		"buffer_days": cint(settings.buffer_days),
 		"week_days": WEEK_DAYS,
 	}
@@ -139,15 +153,19 @@ def create_draft_subscription(data):
 
 	has_plan = bool(data.get("dish_plan"))
 	if has_plan:
-		errors = _plan_errors(data) + _draft_start_errors(data)
+		errors = _plan_errors(data)
 		if errors:
 			frappe.throw("<br>".join(errors), title=_("Cannot create draft"))
 
 	has_addresses = bool(data.get("addresses") or data.get("new_addresses"))
 	if has_addresses:
-		issues = _address_coverage(data, set())["address_issues"]
+		issues = [frappe.utils.escape_html(e) for e in _new_address_errors(data.get("new_addresses"))]
+		# With a plan, the addresses must cover every delivery day, as at the app's
+		# checkout; without one only a day set on two addresses can be caught.
+		needed = _week_plan_days(data.get("week_plan")) if has_plan else set()
+		issues += map(frappe.utils.escape_html, _address_coverage(data, needed)["address_issues"])
 		if issues:
-			frappe.throw("<br>".join(map(frappe.utils.escape_html, issues)), title=_("Cannot create draft"))
+			frappe.throw("<br>".join(issues), title=_("Cannot create draft"))
 
 	customer = _get_or_create_customer(data)
 	cust = frappe.db.get_value("Customer", customer, ["customer_name", "mobile_no", "user"], as_dict=True)
@@ -223,22 +241,77 @@ def create_draft_subscription(data):
 	}
 
 
-def _draft_start_errors(data):
-	"""A draft whose first delivery falls inside the kitchen buffer is expired by
-	background_jobs.update_expired_orders and drops out of the app. Leave the
-	customer at least a day to pay: the same earliest start the page defaults to.
+def _start_window(plan):
+	"""Earliest and latest start dates the app's date picker offers for this plan
+	(SelectStartDateCubit), so the two never disagree.
+
+	Earliest: today + 1 + buffer_days, moved later to the plan's own start when it
+	is date-limited, else to App Settings' start date when that is in the future.
+	The kitchen-buffer floor also keeps the draft clear of update_expired_orders.
+	Latest: the plan's end date when date-limited, else a year after the earliest.
 	"""
-	if not data.get("start_date"):
-		return []
-	buffer_days = cint(frappe.db.get_single_value("App Settings", "buffer_days"))
-	earliest = add_days(getdate(today()), 1 + buffer_days)
-	if getdate(data.start_date) < earliest:
-		return [
-			_("Start Date must be on or after {0}, so the customer has time to pay in the app.").format(
-				frappe.format(earliest, "Date")
+	settings = frappe.get_cached_doc("App Settings")
+	today_date = getdate(today())
+	earliest = add_days(today_date, 1 + max(cint(settings.buffer_days), 0))
+
+	if plan.has_date_limit and plan.start_date and getdate(plan.start_date) > earliest:
+		earliest = getdate(plan.start_date)
+	elif settings.start_date and getdate(settings.start_date) > today_date:
+		earliest = max(getdate(settings.start_date), earliest)
+
+	if plan.has_date_limit and plan.end_date:
+		latest = max(getdate(plan.end_date), today_date, earliest)
+	else:
+		latest = add_days(earliest, START_WINDOW_DAYS)
+	return earliest, latest
+
+
+def _period_limit(period_type):
+	settings = frappe.get_cached_doc("App Settings")
+	if period_type == "Week":
+		return cint(settings.max_weeks) if cint(settings.max_weeks) >= 1 else DEFAULT_MAX_WEEKS
+	if period_type == "Month":
+		return cint(settings.max_months) if cint(settings.max_months) >= 1 else DEFAULT_MAX_MONTHS
+	return None
+
+
+def _week_plan_days(week_plan):
+	if not week_plan or not frappe.db.exists("Week Plan", week_plan):
+		return set()
+	return {d.day for d in frappe.get_cached_doc("Week Plan", week_plan).days}
+
+
+def _new_address_errors(rows):
+	"""The add-address form's rules in the app: location, label, zone, street,
+	building and unit are required; instructions are optional. The dashboard also
+	asks for the address's delivery days, which the app's checkout assigns."""
+	errors = []
+	for i, row in enumerate(rows or [], start=1):
+		row = frappe._dict(row)
+		label = (row.address_title or "").strip() or _("New address {0}").format(i)
+		missing = [
+			title
+			for field, title in (
+				("address_title", _("Label")),
+				("zone", _("Zone")),
+				("street_no", _("Street No")),
+				("building_no", _("Building No")),
+				("unit_no", _("Unit No")),
 			)
+			if not str(row.get(field) or "").strip()
 		]
-	return []
+		if missing:
+			errors.append(_("{0}: {1} required.").format(label, ", ".join(missing)))
+		if not row.get("delivery_days"):
+			errors.append(_("{0}: select at least one delivery day.").format(label))
+		try:
+			lat, lng = float(row.latitude), float(row.longitude)
+			valid = -90 <= lat <= 90 and -180 <= lng <= 180 and not (lat == 0 and lng == 0)
+		except (TypeError, ValueError):
+			valid = False
+		if not valid:
+			errors.append(_("{0}: a valid location (latitude and longitude) is required.").format(label))
+	return errors
 
 
 def _preferences(data):
@@ -249,6 +322,14 @@ def _preferences(data):
 		contact_person_name=(data.get("contact_person_name") or "").strip(),
 		contact_phone=(data.get("contact_phone") or "").strip(),
 	)
+	if prefs.contact_phone:
+		# The app's checkout takes digits only after a fixed +974 prefix and stores just
+		# those digits. Unlike the customer's mobile it need not be a mobile — a
+		# delivery contact may be a landline — but every Qatar number has 8 digits.
+		local = normalize_mobile(prefs.contact_phone)
+		if len(local) != 8:
+			frappe.throw(_("Delivery contact phone must be 8 digits."), title=_("Cannot create draft"))
+		prefs.contact_phone = local
 	for doctype, key in (("Allergen", "allergens"), ("Health Goal", "health_goals")):
 		if not prefs[key]:
 			continue
@@ -274,7 +355,7 @@ def preview_subscription(data):
 	"""Price and schedule the subscription without saving anything."""
 	_check_access()
 	data = frappe._dict(frappe.parse_json(data))
-	errors = _plan_errors(data) + _draft_start_errors(data)
+	errors = _plan_errors(data)
 	if errors:
 		return {"errors": errors}
 
@@ -323,33 +404,38 @@ def _plan_errors(data):
 
 	if data.get("week_plan") not in [wp.week_plan for wp in plan.week_plans]:
 		errors.append(_("Select a Week Plan of {0}.").format(plan_name))
+	elif len(_week_plan_days(data.week_plan)) < MIN_WEEK_PLAN_DAYS:
+		errors.append(
+			_("Week Plan {0} must deliver at least {1} days a week.").format(data.week_plan, MIN_WEEK_PLAN_DAYS)
+		)
 
-	settings = frappe.get_cached_doc("App Settings")
 	period_type = data.get("period_type")
 	period_count = cint(data.get("period_count"))
-	limit = {"Week": cint(settings.max_weeks), "Month": cint(settings.max_months)}.get(period_type)
+	limit = _period_limit(period_type)
 	if limit is None:
 		errors.append(_("Select a period (Week or Month)."))
-	elif period_count < 1 or (limit and period_count > limit):
-		errors.append(_("Number of {0}s must be between 1 and {1}.").format(period_type.lower(), limit or "∞"))
+	elif not 1 <= period_count <= limit:
+		errors.append(_("Number of {0}s must be between 1 and {1}.").format(period_type.lower(), limit))
 
 	if not data.get("start_date"):
 		errors.append(_("Select a Start Date."))
 	else:
-		start = getdate(data.start_date)
-		if start < getdate(today()):
-			errors.append(_("Start Date cannot be in the past."))
-		if plan.has_date_limit and plan.start_date and plan.end_date and not (
-			getdate(plan.start_date) <= start <= getdate(plan.end_date)
-		):
+		earliest, latest = _start_window(plan)
+		if not earliest <= getdate(data.start_date) <= latest:
 			errors.append(
-				_("{0} can only start between {1} and {2}.").format(
-					plan_name, frappe.format(plan.start_date, "Date"), frappe.format(plan.end_date, "Date")
+				_("Start Date must be between {0} and {1}.").format(
+					frappe.format(earliest, "Date"), frappe.format(latest, "Date")
 				)
 			)
 
-	if not data.get("delivery_time_slot"):
+	slot = data.get("delivery_time_slot")
+	if not slot:
 		errors.append(_("Select a Delivery Time Slot."))
+	elif not frappe.db.get_value("Delivery Time Slot", slot, "enabled"):
+		errors.append(_("Delivery Time Slot {0} is not available.").format(slot))
+
+	if (data.get("meal_choice") or "User Select Meal") not in MEAL_CHOICES:
+		errors.append(_("Select a valid Meal Choice."))
 
 	if not errors:
 		pricing = _resolve_pricing(plan_name, selected)
