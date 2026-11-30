@@ -1,22 +1,23 @@
 """Subscription Dashboard: staff create a subscription on a customer's behalf.
 
-Phase 1 (live): staff create or pick a Customer and open a draft subscription
-for them — the same draft the app's get_draft_order starts from — optionally with
-the plan already chosen and priced. When that person signs up or logs in to the
-app with the same mobile number, link_customer_by_mobile (wired through hooks, not
-the app's API) attaches the Customer to their User and the draft shows up in the
-app, where they finish the plan (or pick dishes) and pay. See
+Staff create or pick a Customer and open a draft subscription for them — the
+same draft the app's get_draft_order starts from — with as much of it filled in
+as they know: plan (priced), delivery addresses and preferences (allergens,
+health goals, delivery contact), all optional. When that person signs up or logs
+in to the app with the same mobile number, link_customer_by_mobile (wired through
+hooks, not the app's API) attaches the Customer to their User and the draft shows
+up in the app, where they finish it, pick dishes and pay. See
 create_draft_subscription.
+
+The dashboard never takes payment, so everything it creates is an app draft
+(is_online): a desk-only order would have no way to be paid.
 
 Everything the dashboard needs lives in this module; the mobile app's API
 (savvyeats.api.*) is only imported from, never changed.
 
-Full flow (built, hidden on the page until a later phase) covers what the mobile
-app does up to checkout — customer details, plan, period, delivery addresses — and
-leaves the order as an unpaid draft. Meals are
-not picked here: every delivery date gets the same "Item Not Selected" rows the
-app's add_items produces when nothing is chosen, so the order is priced exactly
-as it would be from the app and dishes can be swapped in later.
+Meals are not picked here: every delivery date gets the same "Item Not Selected"
+rows the app's add_items produces when nothing is chosen, so the order is priced
+exactly as it would be from the app and dishes are picked later.
 
 MY WAY plans are excluded: they are priced per component, so an order with no
 components selected would come out at zero.
@@ -127,9 +128,14 @@ def create_draft_subscription(data):
 	The plan is optional too. When one is given the draft is planned and priced the
 	way the app's add_items would leave it (every meal "Item Not Selected"), replacing
 	the plan of a reused draft; the customer picks dishes and pays in the app.
+
+	Preferences are optional as well. Allergens, health goals and the delivery
+	contact replace a reused draft's only when given, so leaving them empty keeps
+	what the customer already set in the app.
 	"""
 	_check_access()
 	data = frappe._dict(frappe.parse_json(data))
+	prefs = _preferences(data)
 
 	has_plan = bool(data.get("dish_plan"))
 	if has_plan:
@@ -155,7 +161,7 @@ def create_draft_subscription(data):
 	name = _open_draft(customer)
 	reused = bool(name)
 	if reused:
-		order = frappe.get_doc("Sales Order", name) if addresses or has_plan else None
+		order = frappe.get_doc("Sales Order", name) if addresses or has_plan or prefs else None
 	else:
 		order = frappe.get_doc({
 			"doctype": "Sales Order",
@@ -170,6 +176,14 @@ def create_draft_subscription(data):
 		if addresses:
 			order.set("addresses", [{"address": address} for address in addresses])
 			order.customer_address = addresses[0]
+		if prefs.allergens:
+			order.set("allergens", [{"allergen": a} for a in prefs.allergens])
+		if prefs.health_goals:
+			order.set("health_goals", [{"health_goal": h} for h in prefs.health_goals])
+		if prefs.contact_person_name:
+			order.contact_person_name = prefs.contact_person_name
+		if prefs.contact_phone:
+			order.contact_phone = prefs.contact_phone
 		if has_plan:
 			_apply_plan(order, data)
 			# Same flags as the app's add_items. Validate runs so ERPNext fills the item
@@ -192,6 +206,8 @@ def create_draft_subscription(data):
 	return {
 		"name": name,
 		"reused": reused,
+		# A reused draft only changes when something was entered for it.
+		"updated": reused and bool(order),
 		"address_count": len(addresses),
 		"customer": customer,
 		"customer_name": cust.customer_name,
@@ -225,6 +241,28 @@ def _draft_start_errors(data):
 	return []
 
 
+def _preferences(data):
+	"""Preferences from the payload, checked against the enabled options the page offers."""
+	prefs = frappe._dict(
+		allergens=list(dict.fromkeys(data.get("allergens") or [])),
+		health_goals=list(dict.fromkeys(data.get("health_goals") or [])),
+		contact_person_name=(data.get("contact_person_name") or "").strip(),
+		contact_phone=(data.get("contact_phone") or "").strip(),
+	)
+	for doctype, key in (("Allergen", "allergens"), ("Health Goal", "health_goals")):
+		if not prefs[key]:
+			continue
+		enabled = set(frappe.get_all(doctype, filters={"name": ["in", prefs[key]], "enabled": 1}, pluck="name"))
+		unknown = [v for v in prefs[key] if v not in enabled]
+		if unknown:
+			frappe.throw(
+				_("{0} not available: {1}").format(_(doctype), ", ".join(map(frappe.utils.escape_html, unknown))),
+				title=_("Cannot create draft"),
+			)
+	# Falsy when nothing was entered, so a reused draft is left alone.
+	return prefs if any(prefs.values()) else frappe._dict()
+
+
 def _open_draft(customer):
 	return frappe.db.get_value(
 		"Sales Order", {"customer": customer, "docstatus": 0, "is_online": 1, "expired": 0}, "name"
@@ -236,9 +274,7 @@ def preview_subscription(data):
 	"""Price and schedule the subscription without saving anything."""
 	_check_access()
 	data = frappe._dict(frappe.parse_json(data))
-	errors = _plan_errors(data)
-	if cint(data.get("draft")):
-		errors += _draft_start_errors(data)
+	errors = _plan_errors(data) + _draft_start_errors(data)
 	if errors:
 		return {"errors": errors}
 
@@ -259,49 +295,6 @@ def preview_subscription(data):
 		"lines": list(lines.values()),
 		"subtotal": sum(line["amount"] for line in lines.values()),
 		**_address_coverage(data, {d.day for d in order.delivery_dates}),
-	}
-
-
-@frappe.whitelist(methods=["POST"])
-def create_subscription(data):
-	_check_access()
-	data = frappe._dict(frappe.parse_json(data))
-
-	errors = _plan_errors(data)
-	if errors:
-		frappe.throw("<br>".join(errors), title=_("Cannot create subscription"))
-
-	customer = _get_or_create_customer(data)
-	customer_name = frappe.db.get_value("Customer", customer, "customer_name")
-	mobile_no = frappe.db.get_value("Customer", customer, "mobile_no")
-
-	order = _make_order(data, customer)
-	order.contact_person_name = data.get("contact_person_name") or customer_name
-	order.contact_phone = data.get("contact_phone") or mobile_no
-
-	for address in _resolve_addresses(data, customer, customer_name, mobile_no):
-		order.append("addresses", {"address": address})
-
-	# Same flags as the app's add_items: rates come from the Dish Plan Pricing, not the
-	# price list, and must not be re-derived by pricing rules on save. Addresses are
-	# deliberately *not* skipped — the validate hook checks every delivery day is
-	# covered by exactly one address.
-	order.ignore_pricing_rule = 1
-	order.flags.rates_set_by_api = True
-	order.insert()
-
-	return {
-		"name": order.name,
-		"customer": order.customer,
-		"customer_name": order.customer_name,
-		"dish_plan_pricing": order.dish_plan_pricing,
-		"start_date": order.actual_start_date,
-		"end_date": order.actual_end_date,
-		"delivery_count": len(order.delivery_dates),
-		"net_total": order.net_total,
-		"total_taxes_and_charges": order.total_taxes_and_charges,
-		"grand_total": order.rounded_total or order.grand_total,
-		"currency": order.currency,
 	}
 
 
@@ -394,17 +387,11 @@ def _resolve_pricing(dish_plan, meals):
 
 
 def _make_order(data, customer):
-	"""Build the unsaved Sales Order: plan fields, delivery schedule and priced rows."""
+	"""An unsaved, planned and priced Sales Order, for preview_subscription."""
 	order = frappe.new_doc("Sales Order")
 	order.customer = customer
 	order.transaction_date = today()
 	order.order_type = "Sales"
-	order.is_online = 0
-	for allergen in data.get("allergens") or []:
-		order.append("allergens", {"allergen": allergen})
-	for goal in data.get("health_goals") or []:
-		order.append("health_goals", {"health_goal": goal})
-
 	_apply_plan(order, data)
 	return order
 

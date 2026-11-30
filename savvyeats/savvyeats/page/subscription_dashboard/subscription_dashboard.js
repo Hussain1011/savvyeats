@@ -1,14 +1,11 @@
 // Page: Subscription Dashboard
 // Staff create a subscription on a customer's behalf.
-// Phase 1 (live): create or pick a customer, optionally pick the plan and delivery
-// addresses -> draft subscription (priced when a plan is picked), which the customer
-// finishes and pays in the app once they sign up with the same mobile number.
-// Full flow (preferences -> priced desk order) is built but hidden until a later
-// phase; set SWB_FULL_FLOW to true to show it.
+// Steps: 1 customer, 2 plan, 3 delivery addresses, 4 preferences; all but the
+// customer optional -> draft subscription (priced when a plan is picked), which the
+// customer finishes and pays in the app once they sign up with the same mobile number.
 // Server API: savvyeats.savvyeats.page.subscription_dashboard.subscription_dashboard.*
 
 const SWB_API = "savvyeats.savvyeats.page.subscription_dashboard.subscription_dashboard.";
-const SWB_FULL_FLOW = false;
 
 // Qatar only for now: an 8-digit mobile starting with 3, 5, 6 or 7, sent to the
 // server as +974XXXXXXXX.
@@ -85,7 +82,7 @@ class SubscriptionDashboard {
 						<div data-role="customer-profile"></div>`)}
 					${this.plan_card()}
 					${this.address_card(3)}
-					${SWB_FULL_FLOW ? this.preference_card() : ""}
+					${this.preference_card()}
 				</div>
 				<div class="swb-side"><div class="swb-card swb-summary" data-role="summary"></div></div>
 			</div>
@@ -94,14 +91,14 @@ class SubscriptionDashboard {
 
 		this.make_customer_section();
 		this.make_plan_section();
-		if (SWB_FULL_FLOW) this.make_preference_section();
+		this.make_preference_section();
 		this.$("add-address").on("click", () => this.edit_new_address());
 		this.set_mode("new");
 		this.refresh();
 	}
 
 	plan_card() {
-		return this.card(2, SWB_FULL_FLOW ? __("Plan") : __("Plan (optional)"), `
+		return this.card(2, __("Plan (optional)"), `
 			<div data-role="plan"></div>
 			<div class="swb-label">${__("Meals")}</div>
 			<div class="swb-chips" data-role="meals"></div>
@@ -109,7 +106,7 @@ class SubscriptionDashboard {
 	}
 
 	address_card(step) {
-		return this.card(step, SWB_FULL_FLOW ? __("Delivery Addresses") : __("Delivery Addresses (optional)"), `
+		return this.card(step, __("Delivery Addresses (optional)"), `
 			<div class="swb-days" data-role="coverage"></div>
 			<div class="swb-addresses" data-role="addresses"></div>
 			<button class="btn btn-default btn-sm" data-role="add-address">
@@ -118,7 +115,7 @@ class SubscriptionDashboard {
 	}
 
 	preference_card() {
-		return this.card(4, __("Preferences"), `
+		return this.card(4, __("Preferences (optional)"), `
 			<div class="swb-label">${__("Allergens")}</div>
 			<div class="swb-chips" data-role="allergens"></div>
 			<div class="swb-label">${__("Health Goals")}</div>
@@ -400,13 +397,8 @@ class SubscriptionDashboard {
 	}
 
 	uncovered_days() {
-		if (!SWB_FULL_FLOW) {
-			const p = this.local_coverage();
-			return (this.plan_needed_days() || this.setup.week_days).filter((day) => !p || !p.coverage[day].length);
-		}
-		const p = this.preview;
-		if (!p || !p.needed_days) return [];
-		return p.needed_days.filter((day) => !p.coverage[day].length);
+		const p = this.local_coverage();
+		return (this.plan_needed_days() || this.setup.week_days).filter((day) => !p || !p.coverage[day].length);
 	}
 
 	render_addresses() {
@@ -454,7 +446,7 @@ class SubscriptionDashboard {
 		});
 	}
 
-	// Phase 1 works coverage out here from the picked addresses, without waiting on the
+	// Coverage is worked out here from the picked addresses, without waiting on the
 	// server. The needed days are the chosen week plan's; with no plan, every day an
 	// address covers counts as needed.
 	local_coverage() {
@@ -479,8 +471,8 @@ class SubscriptionDashboard {
 		return week ? week.days : null;
 	}
 
-	// Needed days no picked address delivers on. Not a blocker in phase 1: the app
-	// checks coverage at checkout and the customer can add addresses there.
+	// Needed days no picked address delivers on. Not a blocker: the app checks
+	// coverage at checkout and the customer can add addresses there.
 	missing_days() {
 		const needed = this.plan_needed_days();
 		if (!needed) return [];
@@ -497,7 +489,7 @@ class SubscriptionDashboard {
 	}
 
 	render_coverage() {
-		const p = SWB_FULL_FLOW ? this.preview : this.local_coverage();
+		const p = this.local_coverage();
 		if (!p || !p.coverage) {
 			this.$("coverage").html("");
 			return;
@@ -531,17 +523,21 @@ class SubscriptionDashboard {
 					const $c = $(e.currentTarget);
 					this.toggle(this[key], $c.data("value"));
 					$c.toggleClass("on", this[key].has($c.data("value")));
+					this.render_draft_summary();
 				});
 		});
+		// The summary shows whether a reused draft will be updated, which these change.
+		const changed = () => this.render_draft_summary();
 		this.contact = this.field_group("contact", [
 			{
 				fieldtype: "Data",
 				fieldname: "contact_person_name",
 				label: __("Delivery Contact Person"),
-				description: __("Leave empty to use the customer's name and mobile"),
+				description: __("Leave empty to keep the customer's own name and mobile"),
+				onchange: changed,
 			},
 			{ fieldtype: "Column Break" },
-			{ fieldtype: "Data", fieldname: "contact_phone", label: __("Contact Phone"), options: "Phone" },
+			{ fieldtype: "Data", fieldname: "contact_phone", label: __("Contact Phone"), options: "Phone", onchange: changed },
 		]);
 	}
 
@@ -561,29 +557,33 @@ class SubscriptionDashboard {
 		};
 	}
 
-	payload() {
-		// Preferences only exist in the full flow.
-		const contact = (this.contact && this.contact.get_values(true)) || {};
+	preference_payload() {
+		const contact = this.contact.get_values(true) || {};
 		return {
-			customer: this.mode === "existing" ? this.existing_customer.get_value("customer") || null : null,
-			new_customer: this.mode === "new" ? this.new_customer_values() : null,
-			...this.plan_payload(),
-			// Phase 1 saves a draft for the app, which preview checks for a start date
-			// the draft would not expire on.
-			draft: SWB_FULL_FLOW ? 0 : 1,
 			allergens: [...this.allergens],
 			health_goals: [...this.health_goals],
-			addresses: [...this.addresses],
-			new_addresses: this.new_addresses,
 			contact_person_name: contact.contact_person_name,
 			contact_phone: contact.contact_phone,
+		};
+	}
+
+	// What create_draft_subscription takes; preview reads the plan part of it.
+	payload() {
+		return {
+			customer: this.payload_customer(),
+			new_customer: this.mode === "new" ? this.new_customer_values() : null,
+			addresses: [...this.addresses],
+			new_addresses: this.new_addresses,
+			...this.preference_payload(),
+			// No dish_plan = no plan: the server opens the draft without one.
+			...(this.current_plan() ? this.plan_payload() : {}),
 		};
 	}
 
 	customer_errors() {
 		if (this.mode === "existing") {
 			if (!this.customer) return [__("Select a customer.")];
-			if (!SWB_FULL_FLOW && !this.customer.user) {
+			if (!this.customer.user) {
 				if (!this.customer.mobile_no) return [__("Add a mobile no to this customer first, so the draft can reach their app.")];
 				if (swb_mobile_error(swb_local_mobile(this.customer.mobile_no))) {
 					return [
@@ -612,14 +612,10 @@ class SubscriptionDashboard {
 
 		// Until the new preview lands, the shown price is for the previous inputs.
 		this.preview_pending = !!this.plan.get_value("dish_plan");
-		this.render_side();
+		this.render_draft_summary();
 
 		clearTimeout(this._preview_timer);
 		this._preview_timer = setTimeout(() => this.fetch_preview(), 350);
-	}
-
-	render_side() {
-		SWB_FULL_FLOW ? this.render_summary() : this.render_draft_summary();
 	}
 
 	fetch_preview() {
@@ -628,7 +624,7 @@ class SubscriptionDashboard {
 			this._preview_seq = (this._preview_seq || 0) + 1; // drop any in-flight preview
 			this.preview = null;
 			this.preview_pending = false;
-			return this.render_side();
+			return this.render_draft_summary();
 		}
 		const seq = (this._preview_seq = (this._preview_seq || 0) + 1);
 		frappe.call({ method: SWB_API + "preview_subscription", args: { data: payload } }).then((r) => {
@@ -636,89 +632,11 @@ class SubscriptionDashboard {
 			this.preview = r.message;
 			this.preview_pending = false;
 			this.render_coverage();
-			this.render_side();
+			this.render_draft_summary();
 		});
 	}
 
-	render_summary() {
-		const p = this.preview;
-		const plan = this.current_plan();
-		const fmt = (v) => format_currency(v, this.currency);
-		const esc = frappe.utils.escape_html;
-		const name = this.mode === "existing" ? this.customer && this.customer.customer_name : (this.new_customer.get_values(true) || {}).customer_name;
-
-		const blockers = [...this.customer_errors()];
-		if (!plan) blockers.push(__("Select a dish plan."));
-		// Server messages can carry staff-typed text (address labels): escape them.
-		else if (p) blockers.push(...[...(p.errors || []), ...(p.address_issues || [])].map(esc));
-
-		const row = (label, value) => `<div class="swb-row"><span>${label}</span><span>${value || "—"}</span></div>`;
-		const priced = p && !(p.errors || []).length;
-
-		this.$("summary").html(`
-			<div class="swb-card-head">${__("Summary")}</div>
-			<div class="swb-card-body">
-				${row(__("Customer"), name && esc(name))}
-				${row(__("Plan"), plan && esc(plan.label))}
-				${row(__("Pricing"), priced && esc(p.dish_plan_pricing))}
-				${row(__("Period"), plan && `${cint(this.plan.get_value("period_count"))} × ${__(this.plan.get_value("period_type"))}`)}
-				${row(__("Dates"), priced && `${frappe.datetime.str_to_user(p.start_date)} → ${frappe.datetime.str_to_user(p.end_date)}`)}
-				${row(__("Deliveries"), priced && p.delivery_count)}
-				${
-					priced
-						? `<table class="swb-lines">
-							<thead><tr><th>${__("Meal")}</th><th>${__("Qty")}</th><th>${__("Rate")}</th><th>${__("Amount")}</th></tr></thead>
-							<tbody>${p.lines.map((l) => `<tr><td>${esc(l.meal)}</td><td>${l.qty}</td><td>${fmt(l.rate)}</td><td>${fmt(l.amount)}</td></tr>`).join("")}</tbody>
-						</table>
-						<div class="swb-total"><span>${__("Subtotal")}</span><span>${fmt(p.subtotal)}</span></div>
-						<div class="swb-muted swb-small">${__("Taxes and discounts are applied when the order is saved. Dishes can be selected later — every meal starts as \"Item Not Selected\".")}</div>`
-						: ""
-				}
-				${blockers.length ? `<ul class="swb-blockers">${blockers.map((b) => `<li>${b}</li>`).join("")}</ul>` : ""}
-				<button class="btn btn-primary btn-block" data-role="create" ${blockers.length || !priced ? "disabled" : ""}>
-					${__("Create Subscription")}
-				</button>
-			</div>
-		`);
-		this.$("create").on("click", () => this.create());
-	}
-
-	create() {
-		frappe.call({
-			method: SWB_API + "create_subscription",
-			args: { data: this.payload() },
-			freeze: true,
-			freeze_message: __("Creating subscription…"),
-		}).then((r) => r.message && this.render_success(r.message));
-	}
-
-	render_success(o) {
-		const fmt = (v) => format_currency(v, o.currency);
-		const esc = frappe.utils.escape_html;
-		this.$body.html(`
-			<style>${SWB_CSS}</style>
-			<div class="swb-card swb-success">
-				<div class="swb-success-icon">${frappe.utils.icon("check", "lg")}</div>
-				<h3>${__("Subscription created")}</h3>
-				<p class="swb-muted">${__("{0} was saved as a draft for {1}.", [this.order_anchor(o.name), `<b>${esc(o.customer_name)}</b>`])}</p>
-				<div class="swb-success-grid">
-					<div><small>${__("Pricing")}</small><b>${esc(o.dish_plan_pricing)}</b></div>
-					<div><small>${__("Dates")}</small><b>${frappe.datetime.str_to_user(o.start_date)} → ${frappe.datetime.str_to_user(o.end_date)}</b></div>
-					<div><small>${__("Deliveries")}</small><b>${o.delivery_count}</b></div>
-					<div><small>${__("Grand Total")}</small><b>${fmt(o.grand_total)}</b></div>
-				</div>
-				${this.order_link_box(o.name)}
-				<div class="swb-success-actions">
-					<a class="btn btn-primary" href="/app/sales-order/${encodeURIComponent(o.name)}">${__("Open Subscription")}</a>
-					<button class="btn btn-default" data-role="again">${__("Create another")}</button>
-				</div>
-			</div>
-		`);
-		this.$body.find('[data-role="again"]').on("click", () => this.reset());
-		this.bind_order_link(o.name);
-	}
-
-	// ---------- phase 1: draft only ----------
+	// ---------- summary / create ----------
 
 	render_draft_summary() {
 		const esc = frappe.utils.escape_html;
@@ -732,7 +650,10 @@ class SubscriptionDashboard {
 		const missing = this.missing_days();
 		const draft = this.mode === "existing" && this.customer && this.customer.draft_order;
 		const address_count = this.addresses.size + this.new_addresses.length;
-		const updates = address_count || plan;
+		const prefs = this.preference_payload();
+		const has_prefs = !!(prefs.allergens.length || prefs.health_goals.length || prefs.contact_person_name || prefs.contact_phone);
+		const updates = address_count || plan || has_prefs;
+		const list = (values) => values.length && esc(values.join(", "));
 		const row = (label, value) => `<div class="swb-row"><span>${label}</span><span>${value || "—"}</span></div>`;
 
 		this.$("summary").html(`
@@ -745,6 +666,8 @@ class SubscriptionDashboard {
 				${plan ? row(__("Dates"), priced && `${frappe.datetime.str_to_user(p.start_date)} → ${frappe.datetime.str_to_user(p.end_date)}`) : ""}
 				${plan ? row(__("Deliveries"), priced && p.delivery_count) : ""}
 				${row(__("Addresses"), address_count)}
+				${row(__("Allergens"), list(prefs.allergens))}
+				${row(__("Health Goals"), list(prefs.health_goals))}
 				${draft ? row(__("Open draft"), `<a href="/app/sales-order/${encodeURIComponent(draft)}">${esc(draft)}</a>`) : ""}
 				${
 					priced
@@ -760,13 +683,9 @@ class SubscriptionDashboard {
 				}
 				<div class="swb-muted swb-small">${
 					draft
-						? plan && address_count
-							? __("This customer already has an open draft; it will be reused and its plan and addresses replaced.")
-							: plan
-								? __("This customer already has an open draft; it will be reused and its plan replaced.")
-								: address_count
-									? __("This customer already has an open draft; it will be reused and its addresses replaced.")
-									: __("This customer already has an open draft; it will be reused.")
+						? updates
+							? __("This customer already has an open draft; it will be reused, and what you entered here replaces its plan, addresses or preferences.")
+							: __("This customer already has an open draft; it will be reused.")
 						: plan
 							? __("A priced draft is created. The customer picks dishes and pays in the app after signing up with this mobile number.")
 							: __("A draft without a plan is created. The customer finishes the plan and payment in the app after signing up with this mobile number.")
@@ -788,16 +707,7 @@ class SubscriptionDashboard {
 	create_draft() {
 		frappe.call({
 			method: SWB_API + "create_draft_subscription",
-			args: {
-				data: {
-					customer: this.payload_customer(),
-					new_customer: this.mode === "new" ? this.new_customer_values() : null,
-					addresses: [...this.addresses],
-					new_addresses: this.new_addresses,
-					// No dish_plan = no plan: the server opens the draft without one.
-					...(this.current_plan() ? this.plan_payload() : {}),
-				},
-			},
+			args: { data: this.payload() },
 			freeze: true,
 			freeze_message: __("Creating draft subscription…"),
 		}).then((r) => r.message && this.render_draft_success(r.message));
@@ -814,7 +724,7 @@ class SubscriptionDashboard {
 			<style>${SWB_CSS}</style>
 			<div class="swb-card swb-success">
 				<div class="swb-success-icon">${frappe.utils.icon("check", "lg")}</div>
-				<h3>${o.reused ? (o.planned ? __("Existing draft updated") : __("Draft already exists")) : __("Draft subscription created")}</h3>
+				<h3>${o.reused ? (o.updated ? __("Existing draft updated") : __("Draft already exists")) : __("Draft subscription created")}</h3>
 				<p class="swb-muted">${__("{0} is a draft for {1}.", [this.order_anchor(o.name), `<b>${esc(o.customer_name)}</b>`])}${
 					o.address_count ? " " + __("{0} delivery address(es) attached.", [o.address_count]) : ""
 				}</p>
