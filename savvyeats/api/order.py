@@ -139,6 +139,9 @@ def _reset_sales_order_in_place(order):
 	# The draft is reused for the customer's next order, so the amount locked for the
 	# previous order's payment link must not carry over to it.
 	order.locked_amount = 0
+	# The customer is now starting an order of their own, not finishing the one staff
+	# set up, so the dashboard's rule check no longer applies.
+	order.created_from_dashboard = 0
 	order.flags.ignore_validate = True
 	order.flags.ignore_permissions = True
 	order.flags.ignore_mandatory = True
