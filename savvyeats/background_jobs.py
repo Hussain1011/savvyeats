@@ -70,15 +70,21 @@ def update_payment_logs():
 	pay_logs = frappe.get_all("Payment Log", filters={"modified": ["<=", time], "decision": "ACCEPT", "payment_updated": 0, "document_type": "Sales Order"}, fields=["reference_doc"])
 	for d in pay_logs:
 		try:
-			customer = frappe.db.get_value("Sales Order", d.reference_doc, "customer")
-			if customer == "Online Customer":
-				frappe.set_user(frappe.db.get_value("Sales Order", d.reference_doc, "owner"))
-			else:
-				user = frappe.db.get_value("Customer", customer, "user") or "Administrator"
-				frappe.set_user(user)
-			verify_payment(d.reference_doc)
-		except Exception as e:
-			pass
+			# verify_payment only accepts the order's owner. Run as that owner, not as the
+			# customer's linked user: a Subscription Dashboard order paid by payment link
+			# is still owned by the staff member until the customer signs up, and running
+			# it as anyone else left the payment taken but the order never submitted.
+			frappe.set_user(frappe.db.get_value("Sales Order", d.reference_doc, "owner") or "Administrator")
+			result = verify_payment(d.reference_doc)
+			if isinstance(result, dict) and result.get("status") == "error":
+				frappe.log_error(
+					title="Payment verification failed",
+					message="Sales Order {0}: {1}".format(d.reference_doc, result.get("message_en") or result),
+				)
+		except Exception:
+			frappe.log_error(title="Payment verification failed", message="Sales Order {0}".format(d.reference_doc))
+		finally:
+			frappe.set_user("Administrator")
 
 
 def create_subscription_delivery():

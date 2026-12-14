@@ -926,6 +926,10 @@ def update_contact_information(order_id, data):
 		return order
 
 	allowed_fields = {"first_name", "gender", "phone", "birth_date", "hear_about_us", "referred_by"}
+	# The app's checkout sends the name as full_name, which this list never let
+	# through, so the name the customer typed was dropped.
+	if data.get("full_name") and not data.get("first_name"):
+		data["first_name"] = data["full_name"]
 	clean_data = {k: v for k, v in data.items() if k in allowed_fields}
 
 	user = frappe.get_doc("User", frappe.session.user)
