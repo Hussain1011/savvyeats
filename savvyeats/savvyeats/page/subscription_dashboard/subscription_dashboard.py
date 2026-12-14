@@ -273,6 +273,28 @@ def _preferences(data):
 	return prefs if any(prefs.values()) else frappe._dict()
 
 
+def _copy_profile_to_user(customer, user):
+	"""The profile staff captured on the dashboard (the app's checkout contact step)
+	becomes the app user's own, so the app prefills it. What the user already set at
+	signup is kept."""
+	cust = frappe.db.get_value(
+		"Customer", customer, ["gender", "birth_date", "hear_about_us", "referred_by"], as_dict=True
+	) or frappe._dict()
+	current = frappe.db.get_value("User", user, list(cust.keys()), as_dict=True) or frappe._dict()
+	values = {k: v for k, v in cust.items() if v and not current.get(k)}
+	if values:
+		frappe.db.set_value("User", user, values, update_modified=False)
+
+
+def _dashboard_orders(customer):
+	"""Submitted subscriptions the dashboard created for this customer."""
+	return frappe.get_all(
+		"Sales Order",
+		filters={"customer": customer, "docstatus": 1, "created_from_dashboard": 1},
+		pluck="name",
+	)
+
+
 def _open_draft(customer):
 	return frappe.db.get_value(
 		"Sales Order", {"customer": customer, "docstatus": 0, "is_online": 1, "expired": 0}, "name"
@@ -567,9 +589,11 @@ def link_customer_by_mobile(user):
 
 	* only Website Users (app accounts) that have no Customer yet;
 	* only Customers with no User whose mobile matches *and* that hold an open
-	  dashboard draft — an ordinary desk Customer with the same number is left alone;
+	  draft or a subscription made on the dashboard — an ordinary desk Customer with
+	  the same number is left alone;
 	* exactly one match, never a guess;
-	* only draft orders change owner; submitted history is untouched;
+	* only drafts and dashboard-made subscriptions change owner; other submitted
+	  history is untouched;
 	* the Customer's addresses also get a User link so the app lists them.
 
 	Runs inside the app's signup and login, so it must never break them.
@@ -596,7 +620,7 @@ def link_customer_by_mobile(user):
 				},
 				pluck="name",
 			)
-			if _open_draft(name)
+			if _open_draft(name) or _dashboard_orders(name)
 		]
 		if len(customers) != 1:
 			if customers:
@@ -610,8 +634,14 @@ def link_customer_by_mobile(user):
 
 		customer = customers[0]
 		frappe.db.set_value("Customer", customer, "user", user, update_modified=False)
-		for order in frappe.get_all("Sales Order", filters={"customer": customer, "docstatus": 0}, pluck="name"):
+		# Drafts, plus subscriptions staff already took payment for on the dashboard:
+		# the app lists a customer's subscriptions by owner.
+		orders = set(frappe.get_all("Sales Order", filters={"customer": customer, "docstatus": 0}, pluck="name"))
+		orders.update(_dashboard_orders(customer))
+		for order in orders:
 			frappe.db.set_value("Sales Order", order, "owner", user, update_modified=False)
+
+		_copy_profile_to_user(customer, user)
 
 		# A bad Address must not undo the customer link above.
 		frappe.db.savepoint("dashboard_link_addresses")

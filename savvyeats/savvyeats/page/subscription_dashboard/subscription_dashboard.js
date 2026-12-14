@@ -1,11 +1,18 @@
 // Page: Subscription Dashboard
 // Staff create a subscription on a customer's behalf.
-// Steps: 1 customer, 2 plan, 3 delivery addresses, 4 preferences; all but the
-// customer optional -> draft subscription (priced when a plan is picked), which the
-// customer finishes and pays in the app once they sign up with the same mobile number.
+// Three views:
+// - New subscription: 1 customer, 2 plan, 3 delivery addresses, 4 preferences; all but
+//   the customer optional -> a draft subscription (priced when a plan is picked).
+// - Find subscriptions: a customer's subscriptions, to open one.
+// - Order workspace (/app/subscription-dashboard/<order>): finish a draft as the app's
+//   checkout does (dishes, customer profile, voucher and review, payment), or manage a
+//   paid subscription (pause/resume, renew, change dishes). Server API:
+//   subscription_workspace.py, which runs the app's own API.
 // Server API: savvyeats.savvyeats.page.subscription_dashboard.subscription_dashboard.*
 
 const SWB_API = "savvyeats.savvyeats.page.subscription_dashboard.subscription_dashboard.";
+const SWB_WS = "savvyeats.savvyeats.page.subscription_dashboard.subscription_workspace.";
+const SWB_NOT_SELECTED = "Item Not Selected";
 
 // Qatar only for now: an 8-digit mobile starting with 3, 5, 6 or 7, sent to the
 // server as +974XXXXXXXX.
@@ -40,17 +47,110 @@ frappe.pages["subscription-dashboard"].on_page_load = function (wrapper) {
 	wrapper.dashboard = new SubscriptionDashboard(page, wrapper);
 };
 
+frappe.pages["subscription-dashboard"].on_page_show = function (wrapper) {
+	wrapper.dashboard && wrapper.dashboard.route();
+};
+
 class SubscriptionDashboard {
 	constructor(page, wrapper) {
 		this.page = page;
 		this.$body = $(wrapper).find(".layout-main-section");
 		this.currency = frappe.defaults.get_default("currency");
-		this.page.set_secondary_action(__("Start Over"), () => this.reset());
+		this.page.set_secondary_action(__("Start Over"), () => this.open_view("new"));
+		this.view = "new";
 
 		frappe.call(SWB_API + "get_setup_data").then((r) => {
 			this.setup = r.message;
-			this.reset();
+			this.route();
 		});
+		// Opening another order from inside the page changes only the sub-route.
+		frappe.router.on("change", () => {
+			if (frappe.get_route()[0] === "subscription-dashboard") this.route();
+		});
+	}
+
+	// /app/subscription-dashboard opens the current view; /<order> opens its workspace.
+	route() {
+		if (!this.setup) return;
+		const order = frappe.get_route()[1];
+		const key = order ? `order:${order}` : `view:${this.view}`;
+		if (key === this._route_key) return;
+		this._route_key = key;
+		if (order) return (this.workspace = new SwbWorkspace(this, decodeURIComponent(order)));
+		this.view === "find" ? this.render_find() : this.reset();
+	}
+
+	open_view(view) {
+		this.view = view;
+		this._route_key = null;
+		if (frappe.get_route()[1]) return frappe.set_route("subscription-dashboard");
+		this.route();
+	}
+
+	open_order(name) {
+		frappe.set_route("subscription-dashboard", name);
+	}
+
+	nav(active) {
+		const tab = (view, label) => `<button data-view="${view}" class="${active === view ? "active" : ""}">${label}</button>`;
+		return `<div class="swb-nav"><div class="swb-toggle">${tab("new", __("New subscription"))}${tab("find", __("Find subscriptions"))}</div></div>`;
+	}
+
+	bind_nav() {
+		this.$body.find(".swb-nav [data-view]").on("click", (e) => this.open_view($(e.currentTarget).data("view")));
+	}
+
+	// ---------- find subscriptions ----------
+
+	render_find(customer) {
+		this.$body.html(`<style>${SWB_CSS}</style>${this.nav("find")}
+			<div class="swb-card swb-find">
+				<div class="swb-card-head">${__("Find subscriptions")}</div>
+				<div class="swb-card-body"><div data-role="find-customer"></div><div data-role="find-list"></div></div>
+			</div>`);
+		this.bind_nav();
+		const $list = this.$body.find('[data-role="find-list"]');
+		const fg = new frappe.ui.FieldGroup({
+			fields: [
+				{
+					fieldtype: "Link",
+					fieldname: "customer",
+					label: __("Customer"),
+					options: "Customer",
+					get_query: () => ({ filters: { name: ["!=", "Online Customer"], disabled: 0 } }),
+					onchange: () => load(),
+				},
+			],
+			body: this.$body.find('[data-role="find-customer"]'),
+		});
+		fg.make();
+		const load = () => {
+			const name = fg.get_value("customer");
+			this.find_customer = name;
+			if (!name) return $list.html("");
+			frappe.call(SWB_WS + "get_customer_subscriptions", { customer: name }).then((r) => {
+				const rows = r.message || [];
+				const esc = frappe.utils.escape_html;
+				$list.html(
+					rows.length
+						? `<table class="swb-lines swb-find-table"><thead><tr><th>${__("Subscription")}</th><th>${__("Plan")}</th><th>${__("Status")}</th><th>${__("Dates")}</th><th>${__("Amount")}</th><th></th></tr></thead><tbody>${rows
+								.map(
+									(o) => `<tr>
+								<td>${esc(o.name)}${o.renewal_of ? ` <span class="swb-tag">${__("Renewal")}</span>` : ""}</td>
+								<td>${esc(o.dish_plan || "—")}${o.period_count ? ` · ${o.period_count} ${__(o.period_type || "")}` : ""}</td>
+								<td>${swb_status_pill(o)}</td>
+								<td>${o.actual_start_date ? `${frappe.datetime.str_to_user(o.actual_start_date)} → ${frappe.datetime.str_to_user(o.actual_end_date)}` : "—"}</td>
+								<td>${format_currency(o.rounded_total || o.grand_total, o.currency)}</td>
+								<td><button class="btn btn-xs btn-primary" data-open="${esc(o.name)}">${__("Open")}</button></td>
+							</tr>`
+								)
+								.join("")}</tbody></table>`
+						: `<div class="swb-muted">${__("No subscriptions for this customer yet.")}</div>`
+				);
+				$list.find("[data-open]").on("click", (e) => this.open_order($(e.currentTarget).data("open")));
+			});
+		};
+		if (customer || this.find_customer) fg.set_value("customer", customer || this.find_customer);
 	}
 
 	reset() {
@@ -70,6 +170,7 @@ class SubscriptionDashboard {
 	render() {
 		this.$body.html(`
 			<style>${SWB_CSS}</style>
+			${this.nav("new")}
 			<div class="swb">
 				<div class="swb-main">
 					${this.card(1, __("Customer"), `
@@ -88,6 +189,7 @@ class SubscriptionDashboard {
 			</div>
 		`);
 		this.$ = (role) => this.$body.find(`[data-role="${role}"]`);
+		this.bind_nav();
 
 		this.make_customer_section();
 		this.make_plan_section();
@@ -776,12 +878,14 @@ class SubscriptionDashboard {
 				}</p>
 				${this.order_link_box(o.name)}
 				<div class="swb-success-actions">
-					<a class="btn btn-primary" href="/app/sales-order/${encodeURIComponent(o.name)}">${__("Open Subscription")}</a>
+					<button class="btn btn-primary" data-role="continue">${__("Continue: dishes, profile and payment")}</button>
+					<a class="btn btn-default" href="/app/sales-order/${encodeURIComponent(o.name)}">${__("Open Subscription")}</a>
 					<button class="btn btn-default" data-role="again">${__("Create another")}</button>
 				</div>
 			</div>
 		`);
 		this.$body.find('[data-role="again"]').on("click", () => this.reset());
+		this.$body.find('[data-role="continue"]').on("click", () => this.open_order(o.name));
 		this.bind_order_link(o.name);
 	}
 
@@ -810,6 +914,674 @@ class SubscriptionDashboard {
 	toggle(set, value) {
 		set.has(value) ? set.delete(value) : set.add(value);
 	}
+}
+
+// ---------- order workspace ----------
+// Finishes a draft the way the app's checkout does, or manages a paid subscription.
+// Every action runs the app's own API on the server (subscription_workspace.py).
+
+class SwbWorkspace {
+	constructor(dashboard, name) {
+		this.d = dashboard;
+		this.name = name;
+		this.$body = dashboard.$body;
+		this.load();
+	}
+
+	call(method, args = {}, freeze) {
+		return frappe
+			.call({ method: SWB_WS + method, args: { order: this.name, ...args }, freeze: !!freeze, freeze_message: freeze || "" })
+			.then((r) => r.message);
+	}
+
+	load() {
+		return this.call("get_order").then((o) => {
+			this.o = o;
+			this.opts = null;
+			this.render();
+		});
+	}
+
+	fmt(v) {
+		return format_currency(v, this.o.currency);
+	}
+
+	date(v) {
+		return v ? frappe.datetime.str_to_user(v) : "—";
+	}
+
+	render() {
+		const o = this.o;
+		const esc = frappe.utils.escape_html;
+		const draft = o.docstatus === 0;
+		this.$body.html(`
+			<style>${SWB_CSS}</style>
+			${this.d.nav("order")}
+			<div class="swb-card swb-ws-head">
+				<div class="swb-card-body">
+					<div class="swb-ws-title">
+						<div>
+							<h4>${esc(o.name)} ${swb_status_pill(o)}</h4>
+							<div class="swb-muted">${esc(o.customer_name)} · ${esc(o.dish_plan || __("No plan"))}${
+								o.period_count ? ` · ${o.period_count} ${__(o.period_type || "")}` : ""
+							} · ${this.date(o.actual_start_date)} → ${this.date(o.actual_end_date)}</div>
+						</div>
+						<div class="swb-ws-actions">
+							<button class="btn btn-default btn-sm" data-role="back">${__("All subscriptions of this customer")}</button>
+							<a class="btn btn-default btn-sm" href="/app/sales-order/${encodeURIComponent(o.name)}">${__("Open Sales Order")}</a>
+						</div>
+					</div>
+					${
+						o.my_way
+							? `<div class="swb-blockers">${__("MY WAY plans are finished in the app for now: the dashboard does not build them yet.")}</div>`
+							: ""
+					}
+				</div>
+			</div>
+			<div class="swb-ws">${
+				draft
+					? `${this.section("dishes", 1, __("Meal setup and dishes"))}
+					   ${this.section("profile", 2, __("Customer profile"))}
+					   ${this.section("review", 3, __("Review and voucher"))}
+					   ${this.section("payment", 4, __("Payment"))}`
+					: `${this.section("overview", 1, __("Subscription"))}
+					   ${this.section("pause", 2, __("Pause or resume"))}
+					   ${this.section("renew", 3, __("Renew"))}
+					   ${this.section("swap", 4, __("Change dishes"))}
+					   ${this.section("profile", 5, __("Customer profile"))}`
+			}</div>`);
+		this.d.bind_nav();
+		this.$body.find('[data-role="back"]').on("click", () => {
+			this.d.find_customer = o.customer;
+			this.d.open_view("find");
+		});
+		this.$ = (role) => this.$body.find(`[data-ws="${role}"]`);
+
+		if (draft) {
+			this.render_dishes();
+			this.render_profile();
+			this.render_review();
+			this.render_payment();
+		} else {
+			this.render_overview();
+			this.render_pause();
+			this.render_renew();
+			this.render_swap();
+			this.render_profile();
+		}
+	}
+
+	section(role, step, title) {
+		return `<section class="swb-card"><div class="swb-card-head"><span class="swb-step">${step}</span>${title}</div><div class="swb-card-body" data-ws="${role}"></div></section>`;
+	}
+
+	// ---------- 1. meal setup and dishes (draft) ----------
+
+	render_dishes() {
+		const o = this.o;
+		const $s = this.$("dishes");
+		if (o.my_way) return $s.html(`<div class="swb-muted">${__("Not available for MY WAY plans yet.")}</div>`);
+		if (!o.dish_plan) return $s.html(`<div class="swb-muted">${__("This draft has no plan. Start over and choose a plan first.")}</div>`);
+		const savvy = o.meal_choice === "Savvy Choice";
+		$s.html(`
+			<div class="swb-toggle" data-role="choice">
+				<button data-choice="User Select Meal" class="${savvy ? "" : "active"}">${__("Customer's dishes (I'll pick)")}</button>
+				<button data-choice="Savvy Choice" class="${savvy ? "active" : ""}">${__("Savvy's Choice")}</button>
+			</div>
+			<div data-role="picker"></div>`);
+		$s.find("[data-choice]").on("click", (e) => {
+			const choice = $(e.currentTarget).data("choice");
+			if (choice === o.meal_choice || (choice === "User Select Meal" && !savvy)) return;
+			const go = () => this.call("set_meal_choice", { meal_choice: choice }, __("Saving…")).then((d) => ((this.o = d), this.render()));
+			choice === "Savvy Choice" && this.has_dishes()
+				? frappe.confirm(__("Savvy's Choice clears the dishes picked so far; the team curates the menu instead. Continue?"), go)
+				: go();
+		});
+		if (savvy) {
+			return $s
+				.find('[data-role="picker"]')
+				.html(`<p class="swb-muted">${__("Our team will curate the customer's meals from their preferences before the first delivery, and they are notified 24 hours before it. No dishes to pick here.")}</p>`);
+		}
+		$s.find('[data-role="picker"]').html(`<div class="swb-muted">${__("Loading the menu…")}</div>`);
+		this.call("get_dish_options").then((opts) => {
+			this.opts = opts;
+			this.init_selection();
+			this.render_picker();
+		});
+	}
+
+	has_dishes() {
+		return this.o.items.some((i) => i.item_code !== SWB_NOT_SELECTED);
+	}
+
+	item_name(day, meal, code) {
+		if (!meal) return (this.opts.addons.find((a) => a.item_code === code) || {}).item_name || code;
+		return ((this.opts.dates[day] || {})[meal] || []).find((x) => x.item_code === code)?.item_name || code;
+	}
+
+	// The order's dishes; with none picked yet, one default dish per meal and day, as the app pre-selects.
+	init_selection() {
+		const o = this.o;
+		this.days = [...new Set(o.delivery_dates.map((d) => d.date))].sort();
+		this.day = this.day && this.days.includes(this.day) ? this.day : this.days[0];
+		this.sel = o.items
+			.filter((i) => i.item_code !== SWB_NOT_SELECTED)
+			.map((i) => ({
+				delivery_date: i.delivery_date,
+				meal: i.meal || "",
+				item_code: i.item_code,
+				qty: i.qty || 1,
+				note: i.note || "",
+				is_extra: i.is_extra,
+				extra_portion: i.extra_portion,
+			}));
+		this.prefilled = false;
+		if (!this.sel.length) {
+			for (const day of this.days) {
+				for (const meal of o.meals) {
+					const first = ((this.opts.dates[day] || {})[meal] || []).find((x) => x.default);
+					if (first) this.sel.push({ delivery_date: day, meal, item_code: first.item_code, qty: 1, note: "", is_extra: 0, extra_portion: 0 });
+				}
+			}
+			this.prefilled = this.sel.length > 0;
+		}
+		this.dirty = this.prefilled;
+	}
+
+	// The app's pick-dishes check: the first week must be complete; a later day left
+	// short is dropped on save and stays for the customer to pick.
+	dish_issues() {
+		const blocking = [];
+		const later = new Set();
+		for (const day of this.days) {
+			for (const meal of this.o.meals) {
+				const lim = this.opts.limits[meal] || { min: 0, max: null };
+				const n = this.sel.filter((r) => r.delivery_date === day && r.meal === meal && !r.is_extra).length;
+				if (lim.max !== null && n > lim.max) blocking.push(__("{0}: {1} allows up to {2}. Selected {3}.", [this.date(day), meal, lim.max, n]));
+				else if (n < lim.min) {
+					if (day < this.opts.first_week_end) blocking.push(__("{0}: {1} requires at least {2}. Selected {3}.", [this.date(day), meal, lim.min, n]));
+					else later.add(day);
+				}
+			}
+		}
+		return { blocking, later: [...later] };
+	}
+
+	day_state(day) {
+		const short = this.o.meals.some((meal) => {
+			const lim = this.opts.limits[meal] || { min: 0 };
+			return this.sel.filter((r) => r.delivery_date === day && r.meal === meal && !r.is_extra).length < lim.min;
+		});
+		return short ? "missing" : "ok";
+	}
+
+	render_picker() {
+		const esc = frappe.utils.escape_html;
+		const $p = this.$("dishes").find('[data-role="picker"]');
+		const day = this.day;
+		const menu = this.opts.dates[day] || {};
+		const issues = this.dish_issues();
+		const no_menu = !Object.values(menu).some((list) => list.length);
+
+		const meal_block = (meal) => {
+			const lim = this.opts.limits[meal] || { min: 0, max: null };
+			const rows = this.sel.map((r, i) => ({ ...r, i })).filter((r) => r.delivery_date === day && r.meal === meal);
+			const base = rows.filter((r) => !r.is_extra).length;
+			const rule = lim.max === null ? __("at least {0}", [lim.min]) : lim.min === lim.max ? __("exactly {0}", [lim.min]) : __("{0} to {1}", [lim.min, lim.max]);
+			return `<div class="swb-meal">
+				<div class="swb-meal-head"><b>${esc(meal)}</b><span class="${base < lim.min ? "swb-warn" : "swb-muted"}">${__("{0} selected · {1}", [base, rule])}</span></div>
+				${rows.map((r) => this.dish_row(r)).join("")}
+				<div class="swb-chips">${(menu[meal] || [])
+					.map(
+						(x) => `<span class="swb-chip" data-add="${esc(x.item_code)}" data-meal="${esc(meal)}">${frappe.utils.icon("add", "xs")} ${esc(x.item_name)}${
+							x.default ? ` <small>${__("default")}</small>` : ""
+						}</span>`
+					)
+					.join("") || `<span class="swb-muted">${__("No menu published for this meal on this day.")}</span>`}</div>
+			</div>`;
+		};
+		const addon_rows = this.sel.map((r, i) => ({ ...r, i })).filter((r) => r.delivery_date === day && !r.meal);
+
+		$p.html(`
+			${this.prefilled ? `<div class="swb-note">${__("Default dishes were pre-selected for every meal, as the app does. Change them as the customer wants, then save.")}</div>` : ""}
+			<div class="swb-days-scroll">${this.days
+				.map(
+					(d) => `<button class="swb-daybtn ${d === day ? "active" : ""} ${this.day_state(d)}" data-day="${d}">
+						<small>${__(moment(d).format("ddd"))}</small><b>${moment(d).format("D MMM")}</b>${d < this.opts.first_week_end ? `<i>${__("week 1")}</i>` : ""}
+					</button>`
+				)
+				.join("")}</div>
+			${no_menu ? `<div class="swb-blockers">${__("No published menu for {0}. Publish the Dish Schedule for this date first.", [this.date(day)])}</div>` : ""}
+			${this.o.meals.map(meal_block).join("")}
+			<div class="swb-meal">
+				<div class="swb-meal-head"><b>${__("Add-ons")}</b><span class="swb-muted">${__("optional, charged separately")}</span></div>
+				${addon_rows.map((r) => this.dish_row(r)).join("")}
+				<div class="swb-addon-add">
+					<select class="form-control input-sm" data-role="addon">${[`<option value="">${__("Choose an add-on…")}</option>`]
+						.concat(this.opts.addons.map((a) => `<option value="${esc(a.item_code)}">${esc(a.item_name)} (+${this.fmt(a.rate)})</option>`))
+						.join("")}</select>
+					<button class="btn btn-default btn-sm" data-role="add-addon">${__("Add")}</button>
+				</div>
+			</div>
+			${issues.blocking.length ? `<ul class="swb-blockers">${issues.blocking.map((e) => `<li>${esc(e)}</li>`).join("")}</ul>` : ""}
+			${
+				issues.later.length
+					? `<div class="swb-note">${esc(
+							__("Not complete, left for the customer to pick in the app: {0}.", [issues.later.map((d) => this.date(d)).join(", ")])
+					  )}</div>`
+					: ""
+			}
+			<div class="swb-ws-foot">
+				<span class="swb-muted">${this.dirty ? __("Unsaved changes") : __("Saved")}</span>
+				<button class="btn btn-primary btn-sm" data-role="save-dishes" ${issues.blocking.length || !this.dirty ? "disabled" : ""}>${__("Save dishes")}</button>
+			</div>`);
+
+		$p.find("[data-day]").on("click", (e) => {
+			this.day = $(e.currentTarget).data("day");
+			this.render_picker();
+		});
+		$p.find("[data-add]").on("click", (e) => this.add_dish($(e.currentTarget).data("meal"), $(e.currentTarget).data("add")));
+		$p.find('[data-role="add-addon"]').on("click", () => {
+			const code = $p.find('[data-role="addon"]').val();
+			if (!code) return;
+			this.sel.push({ delivery_date: day, meal: "", item_code: code, qty: 1, note: "", is_extra: 0, extra_portion: 0 });
+			this.changed();
+		});
+		$p.find("[data-remove]").on("click", (e) => {
+			this.sel.splice(cint($(e.currentTarget).data("remove")), 1);
+			this.changed();
+		});
+		$p.find("[data-qty]").on("change", (e) => {
+			const v = Math.min(Math.max(cint($(e.currentTarget).val()), 1), 100);
+			this.sel[cint($(e.currentTarget).data("qty"))].qty = v;
+			this.changed();
+		});
+		$p.find("[data-note]").on("change", (e) => {
+			this.sel[cint($(e.currentTarget).data("note"))].note = $(e.currentTarget).val();
+			this.dirty = true;
+		});
+		$p.find("[data-calories]").on("change", (e) => {
+			this.sel[cint($(e.currentTarget).data("calories"))].extra_portion = e.currentTarget.checked ? 1 : 0;
+			this.changed();
+		});
+		$p.find('[data-role="save-dishes"]').on("click", () => this.save_dishes());
+	}
+
+	dish_row(r) {
+		const esc = frappe.utils.escape_html;
+		return `<div class="swb-dish">
+			<div class="swb-dish-name">${esc(this.item_name(r.delivery_date, r.meal, r.item_code))}${
+				r.is_extra ? ` <span class="swb-tag">${__("Extra, charged · not in calories")}</span>` : ""
+			}</div>
+			<input type="number" min="1" max="100" class="form-control input-xs" data-qty="${r.i}" value="${r.qty}" title="${__("Quantity")}">
+			<input type="text" class="form-control input-xs" data-note="${r.i}" value="${esc(r.note || "")}" placeholder="${__("Note")}">
+			${
+				r.meal
+					? ""
+					: `<label class="swb-small" title="${__("Don't add this add-on to the calorie count")}"><input type="checkbox" data-calories="${r.i}" ${r.extra_portion ? "checked" : ""}> ${__("not in calories")}</label>`
+			}
+			<a class="swb-muted" data-remove="${r.i}">${__("Remove")}</a>
+		</div>`;
+	}
+
+	changed() {
+		this.dirty = true;
+		this.render_picker();
+	}
+
+	// Over the meal's max the app asks: add as an extra (charged, not in calories) or replace a dish.
+	add_dish(meal, code) {
+		const day = this.day;
+		const lim = this.opts.limits[meal] || { max: null };
+		const base = this.sel.map((r, i) => ({ ...r, i })).filter((r) => r.delivery_date === day && r.meal === meal && !r.is_extra);
+		const row = { delivery_date: day, meal, item_code: code, qty: 1, note: "", is_extra: 0, extra_portion: 0 };
+		if (lim.max === null || base.length < lim.max) {
+			this.sel.push(row);
+			return this.changed();
+		}
+		const d = new frappe.ui.Dialog({
+			title: __("Meal limit reached"),
+			fields: [
+				{
+					fieldtype: "HTML",
+					options: `<p>${__("{0} allows up to {1} a day. Add this dish as an extra for an additional charge (it won't count toward calories), or replace one of the chosen dishes.", [frappe.utils.escape_html(meal), lim.max])}</p>`,
+				},
+				{
+					fieldtype: "Select",
+					fieldname: "replace",
+					label: __("Dish to replace"),
+					options: base.map((r) => ({ label: this.item_name(day, meal, r.item_code), value: String(r.i) })),
+				},
+			],
+			primary_action_label: __("Replace"),
+			primary_action: (v) => {
+				if (!v.replace) return;
+				this.sel[cint(v.replace)].item_code = code;
+				d.hide();
+				this.changed();
+			},
+			secondary_action_label: __("Add as extra"),
+			secondary_action: () => {
+				this.sel.push({ ...row, is_extra: 1 });
+				d.hide();
+				this.changed();
+			},
+		});
+		d.show();
+	}
+
+	save_dishes() {
+		this.call("save_dishes", { items: this.sel }, __("Saving dishes…")).then((r) => {
+			if (r && r.left_for_customer && r.left_for_customer.length) {
+				frappe.show_alert({ message: __("Saved. {0} day(s) left for the customer to pick.", [r.left_for_customer.length]), indicator: "orange" });
+			} else {
+				frappe.show_alert({ message: __("Dishes saved"), indicator: "green" });
+			}
+			this.load();
+		});
+	}
+
+	// ---------- customer profile (the app's checkout contact step) ----------
+
+	render_profile() {
+		const p = this.o.profile;
+		const $s = this.$("profile");
+		$s.html(`<div data-role="pf"></div>
+			${p.missing.length ? `<ul class="swb-blockers">${p.missing.map((m) => `<li>${frappe.utils.escape_html(m)}</li>`).join("")}</ul>` : ""}
+			<div class="swb-ws-foot"><span class="swb-muted">${__("Saved to the customer, and to their app account when they have one.")}</span>
+			<button class="btn btn-primary btn-sm" data-role="save-profile">${__("Save profile")}</button></div>`);
+		const fg = new frappe.ui.FieldGroup({
+			body: $s.find('[data-role="pf"]'),
+			fields: [
+				{ fieldtype: "Data", fieldname: "full_name", label: __("Full Name"), reqd: 1, default: p.full_name },
+				{ fieldtype: "Select", fieldname: "gender", label: __("Gender"), reqd: 1, options: ["", "Male", "Female"], default: p.gender || "" },
+				{ fieldtype: "Date", fieldname: "birth_date", label: __("Date of Birth"), reqd: 1, default: p.birth_date, max_date: new Date() },
+				{ fieldtype: "Column Break" },
+				{ fieldtype: "Data", fieldname: "phone", label: __("Phone"), reqd: 1, default: p.phone, description: __("8 digits") },
+				{ fieldtype: "Data", fieldname: "hear_about_us", label: __("How did you hear about us?"), reqd: 1, default: p.hear_about_us },
+				{ fieldtype: "Data", fieldname: "referred_by", label: __("Referred by"), default: p.referred_by },
+			],
+		});
+		fg.make();
+		const phone = fg.get_field("phone");
+		phone.$input
+			.attr({ inputmode: "numeric", placeholder: "5555 1234" })
+			.wrap('<div class="swb-phone"></div>')
+			.before(`<span>+${SWB_COUNTRY_CODE}</span>`)
+			.on("input", () => {
+				const local = swb_local_mobile(phone.$input.val()).slice(0, 8);
+				if (phone.$input.val() !== local) phone.$input.val(local);
+			});
+		$s.find('[data-role="save-profile"]').on("click", () => {
+			const values = fg.get_values(true) || {};
+			values.phone = swb_local_mobile(phone.$input.val());
+			this.call("save_profile", { data: values }, __("Saving profile…")).then(() => {
+				frappe.show_alert({ message: __("Profile saved"), indicator: "green" });
+				this.load();
+			});
+		});
+	}
+
+	// ---------- review and voucher ----------
+
+	render_review() {
+		const o = this.o;
+		const t = o.totals;
+		const esc = frappe.utils.escape_html;
+		const row = (label, value, strong) => `<div class="swb-row ${strong ? "swb-total" : ""}"><span>${label}</span><span>${value}</span></div>`;
+		const lines = {};
+		for (const i of o.items) {
+			const key = i.meal ? `${i.meal}${i.is_extra ? ` (${__("extra")})` : ""}` : __("Add-ons");
+			lines[key] = lines[key] || { qty: 0, amount: 0 };
+			lines[key].qty += i.qty;
+			lines[key].amount += i.amount;
+		}
+		const $s = this.$("review");
+		$s.html(`
+			<table class="swb-lines"><thead><tr><th>${__("Item")}</th><th>${__("Qty")}</th><th>${__("Amount")}</th></tr></thead>
+			<tbody>${Object.entries(lines)
+				.map(([k, v]) => `<tr><td>${esc(k)}</td><td>${v.qty}</td><td>${this.fmt(v.amount)}</td></tr>`)
+				.join("")}</tbody></table>
+			${row(__("Subtotal"), this.fmt(t.total))}
+			${row(__("Delivery Fee"), __("FREE"))}
+			${t.total_taxes_and_charges ? row(__("Service Fee"), this.fmt(t.total_taxes_and_charges)) : ""}
+			${t.additional_discount_percentage ? row(__("Discount %"), `${t.additional_discount_percentage}%`) : ""}
+			${t.discount_amount ? row(__("Discount"), `− ${this.fmt(t.discount_amount)}`) : ""}
+			${row(__("Total"), this.fmt(t.grand_total))}
+			${row(__("Amount to pay"), this.fmt(t.rounded_total), true)}
+			<div class="swb-voucher">${
+				o.coupon_code
+					? `<span>${__("Voucher applied")}: <b>${esc(o.coupon_code)}</b></span><button class="btn btn-default btn-sm" data-role="remove-voucher">${__("Remove")}</button>`
+					: `<input type="text" class="form-control input-sm" data-role="voucher" placeholder="${__("Voucher code")}"><button class="btn btn-default btn-sm" data-role="apply-voucher">${__("Apply Code")}</button>`
+			}</div>`);
+		$s.find('[data-role="apply-voucher"]').on("click", () => {
+			const code = ($s.find('[data-role="voucher"]').val() || "").trim();
+			if (!code) return frappe.show_alert({ message: __("Enter Voucher Code"), indicator: "orange" });
+			this.call("apply_voucher", { voucher_code: code }, __("Applying voucher…")).then((d) => {
+				frappe.show_alert({ message: __("Voucher applied"), indicator: "green" });
+				this.o = d;
+				this.render();
+			});
+		});
+		$s.find('[data-role="remove-voucher"]').on("click", () =>
+			this.call("remove_voucher", {}, __("Removing voucher…")).then((d) => ((this.o = d), this.render()))
+		);
+	}
+
+	// ---------- payment ----------
+
+	render_payment() {
+		const o = this.o;
+		const esc = frappe.utils.escape_html;
+		const $s = this.$("payment");
+		if (o.payment_blockers.length) {
+			return $s.html(`<p class="swb-muted">${__("Before the customer can pay:")}</p>
+				<ul class="swb-blockers">${o.payment_blockers.map((b) => `<li>${esc(b)}</li>`).join("")}</ul>`);
+		}
+		$s.html(`
+			<div class="swb-pay">
+				<div class="swb-pay-opt">
+					<h5>${__("Send a payment link")}</h5>
+					<p class="swb-muted">${__("The customer pays {0} by card on SkipCash, no app needed. The subscription becomes active within a few minutes of payment.", [this.fmt(o.totals.rounded_total)])}</p>
+					<div class="swb-link"><input type="text" readonly value="${esc(o.payment_link)}" data-role="pay-url">
+						<button class="btn btn-default btn-sm" data-role="copy-pay">${frappe.utils.icon("link-url", "sm")} ${__("Copy link")}</button></div>
+					<button class="btn btn-default btn-sm" data-role="check-pay">${__("Check payment")}</button>
+				</div>
+				<div class="swb-pay-opt">
+					<h5>${__("Record a cash payment")}</h5>
+					<p class="swb-muted">${__("The customer paid {0} in cash. The subscription is confirmed now and the payment booked.", [this.fmt(o.totals.rounded_total)])}</p>
+					<label class="swb-small"><input type="checkbox" data-role="terms"> ${__("The customer agrees to the Privacy Policy and Terms of Use")}</label>
+					<button class="btn btn-primary btn-sm" data-role="cash" disabled>${__("Record cash payment")}</button>
+				</div>
+			</div>`);
+		$s.find('[data-role="pay-url"]').on("focus", (e) => e.currentTarget.select());
+		$s.find('[data-role="copy-pay"]').on("click", () => frappe.utils.copy_to_clipboard(o.payment_link));
+		$s.find('[data-role="check-pay"]').on("click", () =>
+			this.call("check_link_payment", {}, __("Checking payment…")).then((r) => {
+				if (r.paid) {
+					frappe.show_alert({ message: __("Payment received; the subscription is confirmed."), indicator: "green" });
+					this.load();
+				} else {
+					frappe.msgprint(__("No payment has been received for this subscription yet."));
+				}
+			})
+		);
+		$s.find('[data-role="terms"]').on("change", (e) => $s.find('[data-role="cash"]').prop("disabled", !e.currentTarget.checked));
+		$s.find('[data-role="cash"]').on("click", () =>
+			frappe.confirm(__("Record a cash payment of {0} and confirm {1}?", [this.fmt(o.totals.rounded_total), esc(o.name)]), () =>
+				this.call("record_cash_payment", { terms_accepted: 1 }, __("Recording payment…")).then((d) => {
+					frappe.show_alert({ message: __("Payment recorded; the subscription is confirmed."), indicator: "green" });
+					this.o = d;
+					this.render();
+				})
+			)
+		);
+	}
+
+	// ---------- paid subscription ----------
+
+	render_overview() {
+		const o = this.o;
+		const esc = frappe.utils.escape_html;
+		const row = (label, value) => `<div class="swb-row"><span>${label}</span><span>${value || "—"}</span></div>`;
+		const delivered = o.delivery_dates.filter((d) => d.status !== "Pending" && d.status !== "Paused").length;
+		this.$("overview").html(`
+			${row(__("Meals"), esc(o.meals.join(", ")))}
+			${row(__("Meal choice"), esc(o.meal_choice || ""))}
+			${row(__("Deliveries"), __("{0} of {1} done", [delivered, o.delivery_dates.length]))}
+			${row(__("Addresses"), esc(o.addresses.map((a) => a.title).join(", ")))}
+			${row(__("Allergens"), esc(o.allergens.join(", ")))}
+			${row(__("Paid"), o.payments.map((p) => `${this.fmt(p.amount)} · ${esc(p.mode_of_payment || "")} · ${this.date(p.posting_date)}`).join("<br>") || __("Not recorded"))}
+			${o.renewal_of ? row(__("Renewal of"), `<a data-open="${esc(o.renewal_of)}">${esc(o.renewal_of)}</a>`) : ""}`);
+		this.$("overview").find("[data-open]").on("click", (e) => this.d.open_order($(e.currentTarget).data("open")));
+	}
+
+	render_pause() {
+		const o = this.o;
+		const m = o.manage;
+		const $s = this.$("pause");
+		if (o.subscription_status === "Paused") {
+			$s.html(`<p>${__("Paused from {0} to {1}.", [this.date(o.pause_start_date), this.date(o.pause_end_date)])}</p>
+				<button class="btn btn-primary btn-sm" data-role="resume">${__("Resume subscription")}</button>`);
+			return $s.find('[data-role="resume"]').on("click", () =>
+				frappe.confirm(__("Resume this subscription now?"), () =>
+					this.call("resume", {}, __("Resuming…")).then((d) => {
+						frappe.show_alert({ message: __("Subscription resumed successfully"), indicator: "green" });
+						this.o = d;
+						this.render();
+					})
+				)
+			);
+		}
+		if (!m.pause_enabled) return $s.html(`<div class="swb-muted">${__("Pausing is turned off in App Settings.")}</div>`);
+		if (o.subscription_status !== "Active") return $s.html(`<div class="swb-muted">${__("Only an active subscription can be paused.")}</div>`);
+		if (!m.pauses_left) {
+			return $s.html(`<div class="swb-muted">${__("Pause unavailable: this subscription has used its {0} pause(s).", [m.max_pause])}</div>`);
+		}
+		$s.html(`<p class="swb-muted">${__("Remaining pauses: {0} of {1}. Paused deliveries move to the end of the subscription.", [m.pauses_left, m.max_pause])}</p>
+			<div class="swb-pause">
+				<label>${__("From")}<input type="date" class="form-control input-sm" data-role="p-start" min="${m.pause_from}" max="${m.pause_until}"></label>
+				<label>${__("To")}<input type="date" class="form-control input-sm" data-role="p-end" min="${m.pause_from}" max="${m.pause_end_until}"></label>
+				<button class="btn btn-primary btn-sm" data-role="pause">${__("Pause subscription")}</button>
+			</div>`);
+		$s.find('[data-role="pause"]').on("click", () => {
+			const start = $s.find('[data-role="p-start"]').val();
+			const end = $s.find('[data-role="p-end"]').val();
+			if (!start) return frappe.msgprint(__("Start date is required."));
+			if (!end) return frappe.msgprint(__("End date is required."));
+			if (end <= start) return frappe.msgprint(__("End date must be after start date."));
+			this.call("pause", { start_date: start, end_date: end }, __("Pausing…")).then((d) => {
+				frappe.show_alert({ message: __("Paused successfully"), indicator: "green" });
+				this.o = d;
+				this.render();
+			});
+		});
+	}
+
+	render_renew() {
+		const m = this.o.manage;
+		const esc = frappe.utils.escape_html;
+		const $s = this.$("renew");
+		if (m.draft_renewal) {
+			$s.html(`<p>${__("A renewal is being prepared: {0}.", [esc(m.draft_renewal)])}</p><button class="btn btn-primary btn-sm" data-open="${esc(m.draft_renewal)}">${__("Continue renewal")}</button>`);
+		} else if (m.upcoming_renewal) {
+			$s.html(`<p>${__("Renewal scheduled: {0}.", [esc(m.upcoming_renewal)])}</p><button class="btn btn-default btn-sm" data-open="${esc(m.upcoming_renewal)}">${__("Open renewal")}</button>`);
+		} else if (m.renew_blockers.length) {
+			$s.html(`<ul class="swb-blockers">${m.renew_blockers.map((b) => `<li>${esc(b)}</li>`).join("")}</ul>`);
+		} else {
+			$s.html(`<p class="swb-muted">${__("Same plan, meals and delivery days, starting after this one ends. Dishes are picked for the new dates.")}</p>
+				<button class="btn btn-primary btn-sm" data-role="renew">${__("Renew now")}</button>`);
+		}
+		$s.find("[data-open]").on("click", (e) => this.d.open_order($(e.currentTarget).data("open")));
+		$s.find('[data-role="renew"]').on("click", () =>
+			this.call("renew", {}, __("Creating the renewal…")).then((r) => {
+				const open = () => this.d.open_order(r.name);
+				r.has_gap
+					? frappe.msgprint({
+							title: __("Heads up — delivery gap"),
+							message: __("The first delivery will be {0}. There will be a {1}-day gap with no deliveries.", [this.date(r.start_date), r.gap_days]),
+							primary_action: { label: __("Continue"), action: open },
+					  })
+					: open();
+			})
+		);
+	}
+
+	// The app's Edit Items: same date and meal, nothing inside the buffer window.
+	render_swap() {
+		const o = this.o;
+		const $s = this.$("swap");
+		if (o.manage.my_way) return $s.html(`<div class="swb-muted">${__("Editing a MY WAY plan is not available yet.")}</div>`);
+		$s.html(`<div class="swb-muted">${__("Loading the menu…")}</div>`);
+		this.call("get_dish_options").then((opts) => {
+			this.opts = opts;
+			this.days = [...new Set(o.delivery_dates.map((d) => d.date))].sort();
+			this.day = this.days.find((d) => d >= opts.edit_from) || this.days[0];
+			this.swaps = {};
+			this.render_swap_day();
+		});
+	}
+
+	render_swap_day() {
+		const o = this.o;
+		const esc = frappe.utils.escape_html;
+		const $s = this.$("swap");
+		const day = this.day;
+		const locked = day < this.opts.edit_from;
+		const rows = o.items.filter((i) => i.delivery_date === day);
+		const options = (i) => (i.meal ? ((this.opts.dates[day] || {})[i.meal] || []) : this.opts.addons);
+		$s.html(`
+			<p class="swb-muted">${__("Dishes can be changed from {0}; earlier days are within the kitchen buffer.", [this.date(this.opts.edit_from)])}</p>
+			<div class="swb-days-scroll">${this.days
+				.map((d) => `<button class="swb-daybtn ${d === day ? "active" : ""} ${d < this.opts.edit_from ? "locked" : ""}" data-day="${d}"><small>${__(moment(d).format("ddd"))}</small><b>${moment(d).format("D MMM")}</b></button>`)
+				.join("")}</div>
+			${
+				rows.length
+					? rows
+							.map((i) => {
+								const current = this.swaps[i.name] || i.item_code;
+								const list = options(i);
+								return `<div class="swb-swap"><div class="swb-dish-name"><b>${esc(i.meal || __("Add-on"))}</b></div>
+									<select class="form-control input-sm" data-swap="${esc(i.name)}" ${locked ? "disabled" : ""}>
+										${i.item_code === SWB_NOT_SELECTED ? `<option value="${SWB_NOT_SELECTED}">${__("Not selected yet")}</option>` : ""}
+										${list
+											.map((x) => `<option value="${esc(x.item_code)}" ${x.item_code === current ? "selected" : ""}>${esc(x.item_name)}</option>`)
+											.join("")}
+										${list.some((x) => x.item_code === i.item_code) || i.item_code === SWB_NOT_SELECTED ? "" : `<option value="${esc(i.item_code)}" selected>${esc(i.item_name)}</option>`}
+									</select></div>`;
+							})
+							.join("")
+					: `<div class="swb-muted">${__("No dishes on this day.")}</div>`
+			}
+			${locked ? `<div class="swb-note">${__("Changes within the buffer window can't be edited.")}</div>` : ""}
+			<div class="swb-ws-foot"><span class="swb-muted">${__("{0} change(s)", [Object.keys(this.swaps).length])}</span>
+				<button class="btn btn-primary btn-sm" data-role="save-swaps" ${Object.keys(this.swaps).length ? "" : "disabled"}>${__("Save changes")}</button></div>`);
+		$s.find("[data-day]").on("click", (e) => {
+			this.day = $(e.currentTarget).data("day");
+			this.render_swap_day();
+		});
+		$s.find("[data-swap]").on("change", (e) => {
+			const name = $(e.currentTarget).data("swap");
+			const value = $(e.currentTarget).val();
+			const row = o.items.find((i) => i.name === name);
+			if (value === row.item_code) delete this.swaps[name];
+			else this.swaps[name] = value;
+			this.render_swap_day();
+		});
+		$s.find('[data-role="save-swaps"]').on("click", () => {
+			const changes = Object.entries(this.swaps).map(([name, item_code]) => ({ name, item_code }));
+			this.call("replace_dishes", { changes }, __("Saving changes…")).then(() => {
+				frappe.show_alert({ message: __("Dishes changed"), indicator: "green" });
+				this.load();
+			});
+		});
+	}
+}
+
+function swb_status_pill(o) {
+	const status = o.docstatus === 0 ? "Draft" : o.subscription_status || "Active";
+	const color = { Draft: "gray", Active: "green", Paused: "orange", Pending: "blue", Completed: "darkgrey", Cancelled: "red" }[status] || "gray";
+	return `<span class="indicator-pill ${color}">${__(status)}</span>`;
 }
 
 const SWB_CSS = `
@@ -877,4 +1649,40 @@ const SWB_CSS = `
 	.swb-side { position:static; }
 	.swb-days small { display:none; }
 }
+
+.swb-nav { margin-bottom:12px; }
+.swb-nav .swb-toggle { max-width:420px; }
+.swb-find .swb-card-body > div + div { margin-top:12px; }
+.swb-find-table td { vertical-align:middle; }
+.swb-ws { display:flex; flex-direction:column; gap:16px; padding-bottom:40px; }
+.swb-ws-head { margin-bottom:16px; }
+.swb-ws-title { display:flex; justify-content:space-between; gap:12px; flex-wrap:wrap; align-items:flex-start; }
+.swb-ws-title h4 { margin:0 0 4px; display:flex; gap:8px; align-items:center; }
+.swb-ws-actions { display:flex; gap:8px; flex-wrap:wrap; }
+.swb-ws-foot { display:flex; justify-content:space-between; align-items:center; gap:8px; margin-top:12px; }
+.swb-days-scroll { display:flex; gap:6px; overflow-x:auto; padding-bottom:6px; margin:12px 0; }
+.swb-daybtn { flex:0 0 auto; display:flex; flex-direction:column; align-items:center; min-width:64px; padding:6px 8px; border-radius:8px; border:1px solid var(--border-color); background:var(--control-bg); cursor:pointer; }
+.swb-daybtn small { color:var(--text-muted); }
+.swb-daybtn i { font-style:normal; font-size:10px; color:var(--text-muted); }
+.swb-daybtn.missing { border-color:var(--orange-400, #f5a623); }
+.swb-daybtn.ok { border-color:var(--green-400, #48bb78); }
+.swb-daybtn.locked { opacity:.55; }
+.swb-daybtn.active { background:var(--primary); color:var(--white, #fff); border-color:var(--primary); }
+.swb-daybtn.active small, .swb-daybtn.active i { color:inherit; }
+.swb-meal { border-top:1px solid var(--border-color); padding:10px 0; }
+.swb-meal-head { display:flex; justify-content:space-between; gap:8px; margin-bottom:6px; }
+.swb-warn { color:var(--orange-600, #c05621); }
+.swb-dish { display:grid; grid-template-columns:minmax(0,1fr) 64px minmax(0,160px) auto auto; gap:8px; align-items:center; padding:4px 0; }
+.swb-dish-name { min-width:0; }
+.swb-swap { display:grid; grid-template-columns:140px minmax(0,1fr); gap:8px; align-items:center; padding:4px 0; }
+.swb-addon-add { display:flex; gap:8px; margin-top:6px; }
+.swb-note { margin:8px 0; padding:8px 10px; border-radius:8px; background:var(--bg-blue, #eef6ff); font-size:var(--text-sm, 13px); }
+.swb-voucher { display:flex; gap:8px; align-items:center; margin-top:12px; }
+.swb-voucher input { max-width:220px; }
+.swb-pay { display:grid; grid-template-columns:1fr 1fr; gap:16px; }
+.swb-pay-opt { border:1px solid var(--border-color); border-radius:8px; padding:12px; display:flex; flex-direction:column; gap:8px; align-items:flex-start; }
+.swb-pay-opt h5 { margin:0; }
+.swb-pause { display:flex; gap:12px; align-items:flex-end; flex-wrap:wrap; }
+.swb-pause label { display:flex; flex-direction:column; gap:4px; font-size:var(--text-sm, 13px); }
+@media (max-width: 768px) { .swb-pay { grid-template-columns:1fr; } .swb-dish { grid-template-columns:1fr 64px; } }
 `;
