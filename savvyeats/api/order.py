@@ -432,6 +432,39 @@ def update_items(order_id, items):
 	return send_success_response(message_en, message_ar, order)
 
 
+def match_dish_plan_pricing(dish_plan, meals):
+	"""Name of the enabled Dish Plan Pricing whose meal set is exactly `meals`, or None."""
+	meals = set(meals or [])
+	if not dish_plan or not meals:
+		return None
+
+	matches = [
+		name
+		for name in frappe.get_all(
+			"Dish Plan Pricing",
+			filters={"dish_plan": dish_plan, "enabled": 1, "docstatus": ["<", 2]},
+			pluck="name",
+		)
+		if {row.meal for row in frappe.get_cached_doc("Dish Plan Pricing", name).meals} == meals
+	]
+	if len(matches) > 1:
+		frappe.throw(
+			_(
+				"Multiple Dish Plan Pricings found for Dish Plan {dish_plan} "
+				"with required meals: {meals}. Please fix duplicates."
+			).format(dish_plan=dish_plan, meals=", ".join(sorted(meals)))
+		)
+	return matches[0] if matches else None
+
+
+def resolve_dish_plan_pricing(dish_plan, meals):
+	"""The pricing an order with these meals is charged at: the exact meal-set match,
+	else the plan's default pricing. Same lookup as add_items."""
+	return match_dish_plan_pricing(dish_plan, meals) or frappe.db.get_value(
+		"Dish Plan", dish_plan, "default_pricing_plan"
+	)
+
+
 def _add_dish_plan_items(order, items, meals, meals_list, pricing_plan_meals):
 	"""Build the item rows for a dish-plan order.
 
@@ -731,48 +764,7 @@ def add_items(order_id, items):
 		return order
 
 	def get_pricing_for_required_meals(dish_plan, selected_meals):
-		"""Return name of Dish Plan Pricing whose mandatory meals set matches selected_meals."""
-		if not dish_plan or not selected_meals:
-			return None
-
-		# get all enabled pricing for this dish plan
-		pricing_names = frappe.get_all(
-			"Dish Plan Pricing",
-			filters={
-				"dish_plan": dish_plan,
-				"enabled": 1,
-				"docstatus": ["<", 2],
-			},
-			pluck="name",
-		)
-
-		matches = []
-
-		for name in pricing_names:
-			pricing = frappe.get_cached_doc("Dish Plan Pricing", name)
-
-			# required meals for this pricing = those with mandatory == 1
-			required_meals = {row.meal for row in pricing.meals}
-
-			if required_meals == selected_meals:
-				matches.append(name)
-
-		if not matches:
-			return None
-
-		if len(matches) > 1:
-			# Ideally this never happens if you enforce uniqueness in Dish Plan Pricing
-			frappe.throw(
-				_(
-					"Multiple Dish Plan Pricings found for Dish Plan {dish_plan} "
-					"with required meals: {meals}. Please fix duplicates."
-				).format(
-					dish_plan=dish_plan,
-					meals=", ".join(sorted(selected_meals)),
-				)
-			)
-
-		return matches[0]
+		return match_dish_plan_pricing(dish_plan, selected_meals)
 
 
 	

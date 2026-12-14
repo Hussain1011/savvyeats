@@ -76,7 +76,13 @@ def update_payment_logs():
 			# it as anyone else left the payment taken but the order never submitted.
 			frappe.set_user(frappe.db.get_value("Sales Order", d.reference_doc, "owner") or "Administrator")
 			result = verify_payment(d.reference_doc)
-			if isinstance(result, dict) and result.get("status") == "error":
+			# An amount mismatch is logged once by verify_payment itself; the job keeps
+			# retrying, so the order confirms on its own once the team fixes the total.
+			if (
+				isinstance(result, dict)
+				and result.get("status") == "error"
+				and "amount_mismatch" not in (result.get("errors") or {})
+			):
 				frappe.log_error(
 					title="Payment verification failed",
 					message="Sales Order {0}: {1}".format(d.reference_doc, result.get("message_en") or result),

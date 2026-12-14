@@ -1,6 +1,8 @@
+import erpnext
 import frappe
+from erpnext.setup.utils import get_exchange_rate
 from frappe import _
-from frappe.utils import getdate, add_days, date_diff, cint
+from frappe.utils import getdate, add_days, date_diff, cint, flt
 from savvyeats.api.user import send_error_response, send_success_response
 from savvyeats.custom.sales_order_savvyeats import sales_order_delivery, delivery_schedule
 from savvyeats.api.utils import split_current_and_upcoming
@@ -357,6 +359,54 @@ def _copy_renewal_items(current, draft):
 		})
 
 
+def _reprice_renewal(draft):
+	"""Charge the renewal at today's prices and give it real totals.
+
+	The rows are copied from the current subscription, so they carry the rates it was
+	sold at. Re-price each one the way add_items would price it now: a meal at the
+	per-day price of the pricing that matches the meal set, a MY WAY component or an
+	add-on at its current selling price. Then compute the totals: the draft is saved
+	without validation, and left alone it sat at a total of 0 with last cycle's rates.
+	"""
+	from savvyeats.api.order import _component_price, resolve_dish_plan_pricing
+	from savvyeats.api.utils import is_my_way_plan
+
+	meal_prices = {}
+	if not is_my_way_plan(draft.dish_plan):
+		draft.dish_plan_pricing = resolve_dish_plan_pricing(
+			draft.dish_plan, [m.meal for m in draft.meals if m.meal]
+		)
+		if draft.dish_plan_pricing:
+			pricing = frappe.get_cached_doc("Dish Plan Pricing", draft.dish_plan_pricing)
+			meal_prices = {p.meal: p.per_day_price for p in pricing.meals}
+
+	for row in draft.items:
+		if row.meal and row.meal in meal_prices:
+			price = meal_prices[row.meal]
+		else:
+			uom = frappe.db.get_value("Item", row.item_code, "stock_uom")
+			price = _component_price(draft, row.item_code, uom) if uom else None
+		if price is None:
+			continue
+		row.rate = price
+		row.price_list_rate = price
+		row.discount_percentage = 0
+		row.discount_amount = 0
+
+	draft.ignore_pricing_rule = 1
+	# set_missing_values would fill these, but it checks Customer permission, which
+	# the app's user does not have. The totals only need the exchange rates.
+	company_currency = erpnext.get_company_currency(draft.company)
+	if not draft.price_list_currency:
+		draft.price_list_currency = (
+			frappe.db.get_value("Price List", draft.selling_price_list, "currency") or draft.currency
+		)
+	for field, currency in (("conversion_rate", draft.currency), ("plc_conversion_rate", draft.price_list_currency)):
+		if not flt(draft.get(field)):
+			draft.set(field, 1 if currency == company_currency else get_exchange_rate(currency, company_currency))
+	draft.calculate_taxes_and_totals()
+
+
 @frappe.whitelist(methods=["POST"])
 def create_renewal(order_id):
 	if not frappe.db.get_single_value("App Settings", "enable_pre_renewal"):
@@ -416,6 +466,7 @@ def create_renewal(order_id):
 		draft = frappe.get_doc("Sales Order", existing_draft[0].name)
 		draft.start_date = start_date
 		sales_order_delivery(draft)
+		_reprice_renewal(draft)
 		draft.flags.ignore_validate = True
 		draft.flags.ignore_permissions = True
 		draft.flags.ignore_mandatory = True
@@ -449,6 +500,7 @@ def create_renewal(order_id):
 	# Compute end_date + delivery_dates from the new start, then copy meals onto them.
 	sales_order_delivery(draft)
 	_copy_renewal_items(current, draft)
+	_reprice_renewal(draft)
 
 	draft.flags.ignore_validate = True
 	draft.flags.ignore_permissions = True

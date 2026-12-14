@@ -27,7 +27,7 @@ import frappe
 from frappe import _
 from frappe.utils import add_days, cint, flt, getdate, today
 
-from savvyeats.api.order import _add_dish_plan_items
+from savvyeats.api.order import _add_dish_plan_items, resolve_dish_plan_pricing
 from savvyeats.api.utils import MY_WAY_UI_TYPE
 from savvyeats.custom.sales_order_savvyeats import sales_order_delivery
 
@@ -346,7 +346,7 @@ def _plan_errors(data):
 
 	if not errors:
 		selected = data.get("meals") or []
-		pricing = _resolve_pricing(plan_name, selected)
+		pricing = resolve_dish_plan_pricing(plan_name, selected)
 		if not pricing:
 			errors.append(_("No Dish Plan Pricing is configured for {0}.").format(plan_name))
 		else:
@@ -356,28 +356,6 @@ def _plan_errors(data):
 					errors.append(_("Dish Plan Pricing {0} has no price for {1}.").format(pricing, meal))
 
 	return errors
-
-
-def _resolve_pricing(dish_plan, meals):
-	"""Same lookup as api.order.add_items: the enabled pricing whose meal set matches
-	exactly, else the plan's default pricing."""
-	meals = set(meals)
-	matches = [
-		name
-		for name in frappe.get_all(
-			"Dish Plan Pricing",
-			filters={"dish_plan": dish_plan, "enabled": 1, "docstatus": ["<", 2]},
-			pluck="name",
-		)
-		if {row.meal for row in frappe.get_cached_doc("Dish Plan Pricing", name).meals} == meals
-	]
-	if len(matches) > 1:
-		frappe.throw(
-			_("Multiple Dish Plan Pricings found for Dish Plan {0} with meals: {1}. Please fix duplicates.").format(
-				dish_plan, ", ".join(sorted(meals))
-			)
-		)
-	return (matches[0] if matches else None) or frappe.db.get_value("Dish Plan", dish_plan, "default_pricing_plan")
 
 
 def _make_order(data, customer):
@@ -410,7 +388,7 @@ def _apply_plan(order, data):
 
 	sales_order_delivery(order)
 
-	order.dish_plan_pricing = _resolve_pricing(plan.name, selected)
+	order.dish_plan_pricing = resolve_dish_plan_pricing(plan.name, selected)
 	pricing = frappe.get_cached_doc("Dish Plan Pricing", order.dish_plan_pricing)
 	pricing_meals = {p.meal: p.per_day_price for p in pricing.meals}
 

@@ -323,9 +323,9 @@ def webhook(**kwargs):
 		'reason_code': data.get("StatusId"),
 		'message': data.get("payUrl"),
 		'payment_gateway': payment_gateway,
-		'gateway_settings': gateway_settings.doctype,
-		'gateway_controller': gateway_settings.name,
-		'transaction_id' : data.get("transactionId"),
+		'gateway_settings': gateway_settings,
+		'gateway_controller': gateway_controller,
+		'transaction_id' : transaction_id,
 		'req_transaction_uuid' : data.get("PaymentId"),
 		'req_transaction_type' : "sale",
 		'req_reference_number': "",
@@ -337,7 +337,9 @@ def webhook(**kwargs):
 		'req_card_expiry_date' : "",
 		'card_type' : data.get("CardType"),
 		'card_type_name' : data.get("CardNubmer"),
-		'auth_amount' : data.get("amount"),
+		# SkipCash posts the webhook in PascalCase ("Amount"); `amount` was picked
+		# from either spelling above.
+		'auth_amount' : amount,
 		'signed_field_names' : "",
 		'signed_date_time' : "",
 		'response_data': data,

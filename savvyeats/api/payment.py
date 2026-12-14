@@ -1,6 +1,6 @@
 import frappe
 from frappe import _
-from frappe.utils import getdate, nowdate, cint
+from frappe.utils import getdate, nowdate, cint, flt
 from savvyeats.api.user import send_error_response, send_success_response
 import json
 from erpnext.accounts.doctype.payment_entry.payment_entry import (
@@ -87,12 +87,15 @@ def verify_payment(order_id):
 
 	payment = False
 
-	pl = frappe.get_all("Payment Log", filters={"document_type": order.doctype, "reference_doc": order.name, "decision": "ACCEPT"}, fields=["*"])
+	pl = frappe.get_all("Payment Log", filters={"document_type": order.doctype, "reference_doc": order.name, "decision": "ACCEPT"}, fields=["*"], order_by="creation asc")
 	if pl:
+		log = _matching_payment_log(order, pl)
+		if not log:
+			return _amount_mismatch(order, pl)
 		payment = True
-		mode_of_payment = frappe.db.get_value("Payment Gateway", pl[0].payment_gateway, "gateway_account")
-		reference_name = pl[0].name
-		reference_no = pl[0].req_transaction_uuid
+		mode_of_payment = frappe.db.get_value("Payment Gateway", log.payment_gateway, "gateway_account")
+		reference_name = log.name
+		reference_no = log.req_transaction_uuid
 
 	if not payment:
 		message_en = "Payment not successful."
@@ -130,7 +133,7 @@ def verify_payment(order_id):
 	pe.flags.ignore_permissions = True
 	increment_users_subscribed_if_new_customer(order.customer)
 	pe.submit()
-	frappe.db.set_value("Payment Log", pl[0].name, "payment_updated", 1)
+	frappe.db.set_value("Payment Log", reference_name, "payment_updated", 1)
 	frappe.db.commit()
 	
 
@@ -138,6 +141,48 @@ def verify_payment(order_id):
 	message_ar = "تم التحقق من الدفع بنجاح."
 
 	return send_success_response(message_en, message_ar, order)
+
+
+def _matching_payment_log(order, logs):
+	"""The accepted payment that paid this order's total, or None.
+
+	The order is submitted, and its Payment Entry booked, for the order's total. That
+	is only right when the customer was charged that total: an order changed after its
+	payment page was opened (dishes, plan, coupon) would otherwise go through at the
+	new total while the card was charged the old one. A log with no amount is from a
+	gateway that does not report one and is trusted as before.
+	"""
+	total = flt(order.rounded_total) or flt(order.grand_total)
+	for log in logs:
+		if not log.auth_amount or abs(flt(log.auth_amount) - total) <= 0.01:
+			return log
+	return None
+
+
+def _amount_mismatch(order, logs):
+	"""Leave the order unpaid and flag it, once, for the team to settle."""
+	paid = ", ".join(str(flt(log.auth_amount)) for log in logs)
+	total = flt(order.rounded_total) or flt(order.grand_total)
+	title = "Payment amount mismatch"
+	if not frappe.db.exists("Error Log", {"method": title, "reference_name": order.name}):
+		frappe.log_error(
+			title=title,
+			message=(
+				"Sales Order {0}: the customer paid {1} but the order total is {2}. "
+				"The order was not confirmed. Fix the order to match the payment, or "
+				"refund the difference and record it, then confirm the order."
+			).format(order.name, paid, total),
+			reference_doctype=order.doctype,
+			reference_name=order.name,
+		)
+		frappe.db.commit()
+
+	message_en = (
+		"Your payment of {0} QAR does not match the order total of {1} QAR. "
+		"Our team will review it and contact you."
+	).format(paid, total)
+	message_ar = "المبلغ المدفوع ({0} ريال) لا يطابق إجمالي الطلب ({1} ريال). سيقوم فريقنا بمراجعته والتواصل معك.".format(paid, total)
+	return send_error_response(message_en, message_ar, {"amount_mismatch": [message_en]})
 
 
 @frappe.whitelist()
