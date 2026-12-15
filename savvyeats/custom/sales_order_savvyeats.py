@@ -16,6 +16,10 @@ def validate(self, method):
 	sales_order_delivery(self)
 	if not self.flags.ignore_addresses:
 		validate_addresses(self)
+	# After sales_order_delivery, so the rules see the order's final schedule.
+	from savvyeats.custom.subscription_rules import validate_dashboard_order
+
+	validate_dashboard_order(self)
 
 def preserve_custom_rates(self):
 	for item in self.items:

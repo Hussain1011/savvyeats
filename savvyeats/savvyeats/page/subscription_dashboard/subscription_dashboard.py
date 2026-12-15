@@ -1,22 +1,23 @@
 """Subscription Dashboard: staff create a subscription on a customer's behalf.
 
-Phase 1 (live): staff create or pick a Customer and open a draft subscription
-for them — the same draft the app's get_draft_order starts from — optionally with
-the plan already chosen and priced. When that person signs up or logs in to the
-app with the same mobile number, link_customer_by_mobile (wired through hooks, not
-the app's API) attaches the Customer to their User and the draft shows up in the
-app, where they finish the plan (or pick dishes) and pay. See
+Staff create or pick a Customer and open a draft subscription for them — the
+same draft the app's get_draft_order starts from — with as much of it filled in
+as they know: plan (priced), delivery addresses and preferences (allergens,
+health goals, delivery contact), all optional. When that person signs up or logs
+in to the app with the same mobile number, link_customer_by_mobile (wired through
+hooks, not the app's API) attaches the Customer to their User and the draft shows
+up in the app, where they finish it, pick dishes and pay. See
 create_draft_subscription.
+
+The dashboard never takes payment, so everything it creates is an app draft
+(is_online): a desk-only order would have no way to be paid.
 
 Everything the dashboard needs lives in this module; the mobile app's API
 (savvyeats.api.*) is only imported from, never changed.
 
-Full flow (built, hidden on the page until a later phase) covers what the mobile
-app does up to checkout — customer details, plan, period, delivery addresses — and
-leaves the order as an unpaid draft. Meals are
-not picked here: every delivery date gets the same "Item Not Selected" rows the
-app's add_items produces when nothing is chosen, so the order is priced exactly
-as it would be from the app and dishes can be swapped in later.
+Meals are not picked here: every delivery date gets the same "Item Not Selected"
+rows the app's add_items produces when nothing is chosen, so the order is priced
+exactly as it would be from the app and dishes are picked later.
 
 MY WAY plans are excluded: they are priced per component, so an order with no
 components selected would come out at zero.
@@ -26,13 +27,25 @@ import frappe
 from frappe import _
 from frappe.utils import add_days, cint, flt, getdate, today
 
-from savvyeats.api.order import _add_dish_plan_items
+from savvyeats.api.order import _add_dish_plan_items, resolve_dish_plan_pricing
 from savvyeats.api.utils import MY_WAY_UI_TYPE
 from savvyeats.custom.sales_order_savvyeats import sales_order_delivery
 
-# Qatar only for now; customers are stored as +974XXXXXXXX.
-COUNTRY_CODE = "974"
-WEEK_DAYS = ["Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday", "Sunday"]
+# The mobile app's rules, shared with the Sales Order validate hook so a draft made
+# here keeps meeting them on every later save. Qatar only for now; customers are
+# stored as +974XXXXXXXX.
+from savvyeats.custom.subscription_rules import (
+	COUNTRY_CODE,
+	WEEK_DAYS,
+	address_coverage,
+	contact_phone_error,
+	local_phone,
+	new_address_errors,
+	period_limit,
+	plan_rule_errors,
+	start_window,
+	week_plan_days,
+)
 
 
 def _check_access():
@@ -63,8 +76,11 @@ def get_setup_data():
 			days = [d.day for d in frappe.get_cached_doc("Week Plan", wp.week_plan).days]
 			week_plans.append({"name": wp.week_plan, "days": days})
 
+		earliest, latest = start_window(plan)
 		dish_plans.append({
 			"name": plan.name,
+			"earliest_start": earliest,
+			"latest_start": latest,
 			"label": plan.display_plan_name or plan.plan_name,
 			"ui_type": plan.ui_type,
 			"has_date_limit": cint(plan.has_date_limit),
@@ -89,8 +105,8 @@ def get_setup_data():
 		),
 		"allergens": frappe.get_all("Allergen", filters={"enabled": 1}, order_by="allergen asc", pluck="name"),
 		"health_goals": frappe.get_all("Health Goal", filters={"enabled": 1}, order_by="health_goal asc", pluck="name"),
-		"max_weeks": cint(settings.max_weeks),
-		"max_months": cint(settings.max_months),
+		"max_weeks": period_limit("Week"),
+		"max_months": period_limit("Month"),
 		"buffer_days": cint(settings.buffer_days),
 		"week_days": WEEK_DAYS,
 	}
@@ -127,21 +143,30 @@ def create_draft_subscription(data):
 	The plan is optional too. When one is given the draft is planned and priced the
 	way the app's add_items would leave it (every meal "Item Not Selected"), replacing
 	the plan of a reused draft; the customer picks dishes and pays in the app.
+
+	Preferences are optional as well. Allergens, health goals and the delivery
+	contact replace a reused draft's only when given, so leaving them empty keeps
+	what the customer already set in the app.
 	"""
 	_check_access()
 	data = frappe._dict(frappe.parse_json(data))
+	prefs = _preferences(data)
 
 	has_plan = bool(data.get("dish_plan"))
 	if has_plan:
-		errors = _plan_errors(data) + _draft_start_errors(data)
+		errors = _plan_errors(data)
 		if errors:
 			frappe.throw("<br>".join(errors), title=_("Cannot create draft"))
 
 	has_addresses = bool(data.get("addresses") or data.get("new_addresses"))
 	if has_addresses:
-		issues = _address_coverage(data, set())["address_issues"]
+		issues = [frappe.utils.escape_html(e) for e in new_address_errors(data.get("new_addresses"))]
+		# With a plan, the addresses must cover every delivery day, as at the app's
+		# checkout; without one only a day set on two addresses can be caught.
+		needed = week_plan_days(data.get("week_plan")) if has_plan else set()
+		issues += map(frappe.utils.escape_html, address_coverage(data, needed)["address_issues"])
 		if issues:
-			frappe.throw("<br>".join(map(frappe.utils.escape_html, issues)), title=_("Cannot create draft"))
+			frappe.throw("<br>".join(issues), title=_("Cannot create draft"))
 
 	customer = _get_or_create_customer(data)
 	cust = frappe.db.get_value("Customer", customer, ["customer_name", "mobile_no", "user"], as_dict=True)
@@ -155,7 +180,7 @@ def create_draft_subscription(data):
 	name = _open_draft(customer)
 	reused = bool(name)
 	if reused:
-		order = frappe.get_doc("Sales Order", name) if addresses or has_plan else None
+		order = frappe.get_doc("Sales Order", name) if addresses or has_plan or prefs else None
 	else:
 		order = frappe.get_doc({
 			"doctype": "Sales Order",
@@ -167,9 +192,20 @@ def create_draft_subscription(data):
 			"transaction_date": today(),
 		})
 	if order:
+		# From here on every save of this draft is held to the app's rules, by
+		# subscription_rules.validate_dashboard_order.
+		order.created_from_dashboard = 1
 		if addresses:
 			order.set("addresses", [{"address": address} for address in addresses])
 			order.customer_address = addresses[0]
+		if prefs.allergens:
+			order.set("allergens", [{"allergen": a} for a in prefs.allergens])
+		if prefs.health_goals:
+			order.set("health_goals", [{"health_goal": h} for h in prefs.health_goals])
+		if prefs.contact_person_name:
+			order.contact_person_name = prefs.contact_person_name
+		if prefs.contact_phone:
+			order.contact_phone = prefs.contact_phone
 		if has_plan:
 			_apply_plan(order, data)
 			# Same flags as the app's add_items. Validate runs so ERPNext fills the item
@@ -192,6 +228,8 @@ def create_draft_subscription(data):
 	return {
 		"name": name,
 		"reused": reused,
+		# A reused draft only changes when something was entered for it.
+		"updated": reused and bool(order),
 		"address_count": len(addresses),
 		"customer": customer,
 		"customer_name": cust.customer_name,
@@ -207,22 +245,54 @@ def create_draft_subscription(data):
 	}
 
 
-def _draft_start_errors(data):
-	"""A draft whose first delivery falls inside the kitchen buffer is expired by
-	background_jobs.update_expired_orders and drops out of the app. Leave the
-	customer at least a day to pay: the same earliest start the page defaults to.
-	"""
-	if not data.get("start_date"):
-		return []
-	buffer_days = cint(frappe.db.get_single_value("App Settings", "buffer_days"))
-	earliest = add_days(getdate(today()), 1 + buffer_days)
-	if getdate(data.start_date) < earliest:
-		return [
-			_("Start Date must be on or after {0}, so the customer has time to pay in the app.").format(
-				frappe.format(earliest, "Date")
+def _preferences(data):
+	"""Preferences from the payload, checked against the enabled options the page offers."""
+	prefs = frappe._dict(
+		allergens=list(dict.fromkeys(data.get("allergens") or [])),
+		health_goals=list(dict.fromkeys(data.get("health_goals") or [])),
+		contact_person_name=(data.get("contact_person_name") or "").strip(),
+		contact_phone=(data.get("contact_phone") or "").strip(),
+	)
+	if prefs.contact_phone:
+		error = contact_phone_error(prefs.contact_phone)
+		if error:
+			frappe.throw(error, title=_("Cannot create draft"))
+		# Stored as the app's checkout stores it: the digits after +974.
+		prefs.contact_phone = local_phone(prefs.contact_phone)
+	for doctype, key in (("Allergen", "allergens"), ("Health Goal", "health_goals")):
+		if not prefs[key]:
+			continue
+		enabled = set(frappe.get_all(doctype, filters={"name": ["in", prefs[key]], "enabled": 1}, pluck="name"))
+		unknown = [v for v in prefs[key] if v not in enabled]
+		if unknown:
+			frappe.throw(
+				_("{0} not available: {1}").format(_(doctype), ", ".join(map(frappe.utils.escape_html, unknown))),
+				title=_("Cannot create draft"),
 			)
-		]
-	return []
+	# Falsy when nothing was entered, so a reused draft is left alone.
+	return prefs if any(prefs.values()) else frappe._dict()
+
+
+def _copy_profile_to_user(customer, user):
+	"""The profile staff captured on the dashboard (the app's checkout contact step)
+	becomes the app user's own, so the app prefills it. What the user already set at
+	signup is kept."""
+	cust = frappe.db.get_value(
+		"Customer", customer, ["gender", "birth_date", "hear_about_us", "referred_by"], as_dict=True
+	) or frappe._dict()
+	current = frappe.db.get_value("User", user, list(cust.keys()), as_dict=True) or frappe._dict()
+	values = {k: v for k, v in cust.items() if v and not current.get(k)}
+	if values:
+		frappe.db.set_value("User", user, values, update_modified=False)
+
+
+def _dashboard_orders(customer):
+	"""Submitted subscriptions the dashboard created for this customer."""
+	return frappe.get_all(
+		"Sales Order",
+		filters={"customer": customer, "docstatus": 1, "created_from_dashboard": 1},
+		pluck="name",
+	)
 
 
 def _open_draft(customer):
@@ -237,8 +307,6 @@ def preview_subscription(data):
 	_check_access()
 	data = frappe._dict(frappe.parse_json(data))
 	errors = _plan_errors(data)
-	if cint(data.get("draft")):
-		errors += _draft_start_errors(data)
 	if errors:
 		return {"errors": errors}
 
@@ -258,50 +326,7 @@ def preview_subscription(data):
 		"delivery_count": len(order.delivery_dates),
 		"lines": list(lines.values()),
 		"subtotal": sum(line["amount"] for line in lines.values()),
-		**_address_coverage(data, {d.day for d in order.delivery_dates}),
-	}
-
-
-@frappe.whitelist(methods=["POST"])
-def create_subscription(data):
-	_check_access()
-	data = frappe._dict(frappe.parse_json(data))
-
-	errors = _plan_errors(data)
-	if errors:
-		frappe.throw("<br>".join(errors), title=_("Cannot create subscription"))
-
-	customer = _get_or_create_customer(data)
-	customer_name = frappe.db.get_value("Customer", customer, "customer_name")
-	mobile_no = frappe.db.get_value("Customer", customer, "mobile_no")
-
-	order = _make_order(data, customer)
-	order.contact_person_name = data.get("contact_person_name") or customer_name
-	order.contact_phone = data.get("contact_phone") or mobile_no
-
-	for address in _resolve_addresses(data, customer, customer_name, mobile_no):
-		order.append("addresses", {"address": address})
-
-	# Same flags as the app's add_items: rates come from the Dish Plan Pricing, not the
-	# price list, and must not be re-derived by pricing rules on save. Addresses are
-	# deliberately *not* skipped — the validate hook checks every delivery day is
-	# covered by exactly one address.
-	order.ignore_pricing_rule = 1
-	order.flags.rates_set_by_api = True
-	order.insert()
-
-	return {
-		"name": order.name,
-		"customer": order.customer,
-		"customer_name": order.customer_name,
-		"dish_plan_pricing": order.dish_plan_pricing,
-		"start_date": order.actual_start_date,
-		"end_date": order.actual_end_date,
-		"delivery_count": len(order.delivery_dates),
-		"net_total": order.net_total,
-		"total_taxes_and_charges": order.total_taxes_and_charges,
-		"grand_total": order.rounded_total or order.grand_total,
-		"currency": order.currency,
+		**address_coverage(data, {d.day for d in order.delivery_dates}),
 	}
 
 
@@ -317,49 +342,11 @@ def _plan_errors(data):
 	if plan.ui_type == MY_WAY_UI_TYPE:
 		errors.append(_("MY WAY plans cannot be created from the Subscription Dashboard yet."))
 
-	plan_meals = {m.meal: m for m in plan.meals}
-	selected = data.get("meals") or []
-	if not selected:
-		errors.append(_("Select at least one meal."))
-	for meal in selected:
-		if meal not in plan_meals:
-			errors.append(_("Meal {0} is not part of {1}.").format(meal, plan_name))
-	for meal, row in plan_meals.items():
-		if row.mandatory and meal not in selected:
-			errors.append(_("Meal {0} is mandatory for {1}.").format(meal, plan_name))
-
-	if data.get("week_plan") not in [wp.week_plan for wp in plan.week_plans]:
-		errors.append(_("Select a Week Plan of {0}.").format(plan_name))
-
-	settings = frappe.get_cached_doc("App Settings")
-	period_type = data.get("period_type")
-	period_count = cint(data.get("period_count"))
-	limit = {"Week": cint(settings.max_weeks), "Month": cint(settings.max_months)}.get(period_type)
-	if limit is None:
-		errors.append(_("Select a period (Week or Month)."))
-	elif period_count < 1 or (limit and period_count > limit):
-		errors.append(_("Number of {0}s must be between 1 and {1}.").format(period_type.lower(), limit or "∞"))
-
-	if not data.get("start_date"):
-		errors.append(_("Select a Start Date."))
-	else:
-		start = getdate(data.start_date)
-		if start < getdate(today()):
-			errors.append(_("Start Date cannot be in the past."))
-		if plan.has_date_limit and plan.start_date and plan.end_date and not (
-			getdate(plan.start_date) <= start <= getdate(plan.end_date)
-		):
-			errors.append(
-				_("{0} can only start between {1} and {2}.").format(
-					plan_name, frappe.format(plan.start_date, "Date"), frappe.format(plan.end_date, "Date")
-				)
-			)
-
-	if not data.get("delivery_time_slot"):
-		errors.append(_("Select a Delivery Time Slot."))
+	errors += plan_rule_errors(data, plan)
 
 	if not errors:
-		pricing = _resolve_pricing(plan_name, selected)
+		selected = data.get("meals") or []
+		pricing = resolve_dish_plan_pricing(plan_name, selected)
 		if not pricing:
 			errors.append(_("No Dish Plan Pricing is configured for {0}.").format(plan_name))
 		else:
@@ -371,40 +358,12 @@ def _plan_errors(data):
 	return errors
 
 
-def _resolve_pricing(dish_plan, meals):
-	"""Same lookup as api.order.add_items: the enabled pricing whose meal set matches
-	exactly, else the plan's default pricing."""
-	meals = set(meals)
-	matches = [
-		name
-		for name in frappe.get_all(
-			"Dish Plan Pricing",
-			filters={"dish_plan": dish_plan, "enabled": 1, "docstatus": ["<", 2]},
-			pluck="name",
-		)
-		if {row.meal for row in frappe.get_cached_doc("Dish Plan Pricing", name).meals} == meals
-	]
-	if len(matches) > 1:
-		frappe.throw(
-			_("Multiple Dish Plan Pricings found for Dish Plan {0} with meals: {1}. Please fix duplicates.").format(
-				dish_plan, ", ".join(sorted(meals))
-			)
-		)
-	return (matches[0] if matches else None) or frappe.db.get_value("Dish Plan", dish_plan, "default_pricing_plan")
-
-
 def _make_order(data, customer):
-	"""Build the unsaved Sales Order: plan fields, delivery schedule and priced rows."""
+	"""An unsaved, planned and priced Sales Order, for preview_subscription."""
 	order = frappe.new_doc("Sales Order")
 	order.customer = customer
 	order.transaction_date = today()
 	order.order_type = "Sales"
-	order.is_online = 0
-	for allergen in data.get("allergens") or []:
-		order.append("allergens", {"allergen": allergen})
-	for goal in data.get("health_goals") or []:
-		order.append("health_goals", {"health_goal": goal})
-
 	_apply_plan(order, data)
 	return order
 
@@ -429,7 +388,7 @@ def _apply_plan(order, data):
 
 	sales_order_delivery(order)
 
-	order.dish_plan_pricing = _resolve_pricing(plan.name, selected)
+	order.dish_plan_pricing = resolve_dish_plan_pricing(plan.name, selected)
 	pricing = frappe.get_cached_doc("Dish Plan Pricing", order.dish_plan_pricing)
 	pricing_meals = {p.meal: p.per_day_price for p in pricing.meals}
 
@@ -561,39 +520,6 @@ def _address_summary(name):
 	}
 
 
-def _address_coverage(data, needed_days):
-	"""Mirror of validate_addresses for addresses that may not exist yet.
-
-	Returns which address delivers on each weekday plus the problems that would make
-	the Sales Order's validate hook reject the order.
-	"""
-	coverage = {day: [] for day in WEEK_DAYS}
-	issues = []
-	sources = [(frappe.db.get_value("Address", name, "address_title") or name, frappe.get_all("Address Delivery Days", filters={"parent": name, "parenttype": "Address"}, pluck="day"))
-		for name in data.get("addresses") or []]
-	sources += [((r.get("address_title") or _("New address")), r.get("delivery_days") or [])
-		for r in data.get("new_addresses") or []]
-
-	for label, days in sources:
-		for day in days:
-			if day in coverage:
-				coverage[day].append(label)
-
-	if not sources:
-		issues.append(_("Add at least one delivery address."))
-	for day in WEEK_DAYS:
-		if len(coverage[day]) > 1:
-			issues.append(_("{0} is set on more than one address: {1}.").format(day, ", ".join(coverage[day])))
-		elif day in needed_days and not coverage[day]:
-			issues.append(_("No address delivers on {0}.").format(day))
-
-	return {
-		"needed_days": [day for day in WEEK_DAYS if day in needed_days],
-		"coverage": coverage,
-		"address_issues": issues,
-	}
-
-
 # --- Linking a dashboard customer to the app user ---------------------------
 
 
@@ -602,12 +528,7 @@ def normalize_mobile(mobile_no):
 
 	Staff may type it with the country code ("+974 5551 2345", "0097455512345").
 	"""
-	digits = "".join(c for c in (mobile_no or "") if c.isdigit())
-	if digits.startswith("00"):
-		digits = digits[2:]
-	if digits.startswith(COUNTRY_CODE) and len(digits) > 8:
-		digits = digits[len(COUNTRY_CODE):]
-	return digits
+	return local_phone(mobile_no)
 
 
 def mobile_error(local):
@@ -646,9 +567,11 @@ def link_customer_by_mobile(user):
 
 	* only Website Users (app accounts) that have no Customer yet;
 	* only Customers with no User whose mobile matches *and* that hold an open
-	  dashboard draft — an ordinary desk Customer with the same number is left alone;
+	  draft or a subscription made on the dashboard — an ordinary desk Customer with
+	  the same number is left alone;
 	* exactly one match, never a guess;
-	* only draft orders change owner; submitted history is untouched;
+	* only drafts and dashboard-made subscriptions change owner; other submitted
+	  history is untouched;
 	* the Customer's addresses also get a User link so the app lists them.
 
 	Runs inside the app's signup and login, so it must never break them.
@@ -675,7 +598,7 @@ def link_customer_by_mobile(user):
 				},
 				pluck="name",
 			)
-			if _open_draft(name)
+			if _open_draft(name) or _dashboard_orders(name)
 		]
 		if len(customers) != 1:
 			if customers:
@@ -689,8 +612,14 @@ def link_customer_by_mobile(user):
 
 		customer = customers[0]
 		frappe.db.set_value("Customer", customer, "user", user, update_modified=False)
-		for order in frappe.get_all("Sales Order", filters={"customer": customer, "docstatus": 0}, pluck="name"):
+		# Drafts, plus subscriptions staff already took payment for on the dashboard:
+		# the app lists a customer's subscriptions by owner.
+		orders = set(frappe.get_all("Sales Order", filters={"customer": customer, "docstatus": 0}, pluck="name"))
+		orders.update(_dashboard_orders(customer))
+		for order in orders:
 			frappe.db.set_value("Sales Order", order, "owner", user, update_modified=False)
+
+		_copy_profile_to_user(customer, user)
 
 		# A bad Address must not undo the customer link above.
 		frappe.db.savepoint("dashboard_link_addresses")
